@@ -1,0 +1,69 @@
+
+[package]
+name = "hio_quic_plain"
+version = "0.1.2"
+description = "Encryption-free plaintext QUIC transport over hio_quic_core with fixed-offset hio_quic_dcid routing and eBPF hot-restart draining"
+keywords = ["quic", "plaintext", "rpc", "udp", "ebpf"]
+categories = ["network-programming", "asynchronous"]
+
+[package.edition]
+workspace = true
+
+[package.rust-version]
+workspace = true
+
+[package.license]
+workspace = true
+
+[package.repository]
+workspace = true
+
+[package.metadata.docs.rs]
+all-features = true
+
+[lints]
+workspace = true
+
+[dependencies]
+crc32fast = "1.5"
+fastrand = "2.5"
+ihash = "0.3.0"
+thiserror = "2.0.21"
+
+[dependencies.hio_buf]
+version = "0.2.4"
+path = "../../core/buf"
+
+[dependencies.hio_exec]
+version = "0.2.4"
+path = "../../core/exec"
+
+[dependencies.hio_net]
+version = "0.2.0"
+path = "../../net/net"
+
+[dependencies.hio_quic_core]
+version = "0.1.1"
+path = "../quic_core"
+
+[dependencies.hio_quic_dcid]
+version = "0.1.1"
+path = "../quic_dcid"
+
+[dependencies.hio_trait]
+version = "0.2.2"
+path = "../../core/trait"
+features = ["std"]
+
+[dependencies.hio_udp]
+version = "0.2.0"
+path = "../../net/udp"
+
+[dev-dependencies.hio]
+workspace = true
+features = ["udp", "macro"]
+
+[dev-dependencies.hio_restart]
+version = "0.2.2"
+path = "../restart"
+features = ["test-support"]

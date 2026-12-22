@@ -1,0 +1,64 @@
+$RZpQWK7BMvMAnQ3MKZbRxA
+siDXEVAagwFFfBrBN_V9Ew [![crates.io](https://img.shields.io/crates/v/hio_quic_dcid.svg)](https://crates.io/crates/hio_quic_dcid) [![docs.rs](https://img.shields.io/docsrs/hio_quic_dcid)](https://docs.rs/crate/hio_quic_dcid) [![license](https://img.shields.io/badge/license-MulanPSL--2.0-blue.svg)](https://license.coscl.org.cn/MulanPSL2)
+l2_Q7yRQZb1HPxy9tZJYdw [![English](https://fastly.jsdelivr.net/npm/@i18n.site/svg@2.2.2/en.svg)](https://atomgit.com/anydb/hio-rpc/blob/main/quic_dcid/README.md) [![简体中文](https://fastly.jsdelivr.net/npm/@i18n.site/svg@2.2.2/zh.svg)](https://atomgit.com/anydb/hio-rpc/blob/main/quic_dcid/i18n/zh/README.md)
+PWmvBzSlmTYqfuc-Za9D3g # hio_quic_dcid
+F7-jrH5ZWRUbYc4QEu5HWA QUIC 目标连接 ID 布局的唯一来源，用户态协议栈与 eBPF `SK_REUSEPORT` 热重启路由共用同一份定义。
+Q3PXUJBjfjtzX34UkjlPQw 服务端签发的 DCID 携带拥有该连接的代际与工作核号，路由据此把 1-RTT 包送回过核；热重启切换代际时，旧连接的包仍能被正确投递。crate 只定义线格式常量、固定标签前缀与 `sock_index` 映射，没有依赖，任何层都可以直接使用而不引入 QUIC 协议栈。
+ykyaPEHv5JEJ7VkDm-tLnw # 布局
+IdDYhTyiLhg1iKBLLETTHA 八字节服务端 DCID：
+-9w3XWGQpR9Jr4AiCnrABA 字节 0：高四位固定魔数 `0x4`，低四位布局版本 `0x1`，合并为 `DCID_TAG`。
+G7tFxaMlvCOqKV8sNBXLeA 字节 1：代际，取值为 `0` 或 `1`。
+fGc07zzwnZZlpRyZEz1OrQ 字节 2：工作核号。
+_f9-jEpAcvNdyzsHrYtyeQ 字节 3 到 7：对路由不透明的后缀，由 QUIC 栈填入随机值，用于区分同核上的连接。
+x1X2aCYjsVU7XYwNhn9GVw 编解码只涉及前三字节标签前缀。`DcidRoute` 是路由视图，负责前缀的编码与解码，以及双代际套接字数组中的下标计算。1-RTT 包把该前缀放在首字节之后，调用方按 `SHORT_TAG_OFF` 读取。
+BToVobQvOJ2eIicmbQg8UA # 使用
+tcViWnnpe7GAcwOmm6dJ8g ```rust
+r6pp7qQHw94GAy8XppvJJA use hio_quic_dcid::DcidRoute;
+OUTsP9SRY2iMCHWbnj-VXg // 编码服务端 DCID 的标签前缀。
+LLDtfCm4RsaYbO-Kqx-CxQ let route = DcidRoute::new(1, 9);
+SEadaoYkU55cS3CTnACTBg let prefix = route.encode_prefix();
+gu0dtNbd3x_FFMD1fyv2FQ // 解码前缀，再映射到套接字槽位。
+yoliZHIj1Zo33cTez7BFcg let mut raw = [0_u8; 8];
+ZoevVFlFFyn9ypJIbu00Sg raw[..prefix.len()].copy_from_slice(&prefix);
+CEOrKQHCM7vw41EY2ZK38g let parsed = DcidRoute::decode_prefix(&raw).expect("route");
+24O2RX0MZU4HGjvuKTBqIA assert_eq!(parsed, route);
+aJ-aHkcnHfBY0wTbQY73jg assert_eq!(parsed.sock_index(), 64 + 9);
+j9puHgaNvpb1sY_XsgqlVw ```
+chuYXfB1PfdE_QTkVw4REw # 接口
+rFoh_uRYlAKW8CGf6LQunw `DcidRoute`：`new`、`encode_prefix`、`decode_prefix`、`sock_index`。
+zXSQ3-dkKvYkhCiwl1y-rA `DCID_LEN`、`DCID_MAGIC`、`DCID_VER`、`DCID_TAG`、`SUFFIX_OFF`、`SUFFIX_LEN`：DCID 布局常量。
+TDu9mQPYEr-b0glKSYEj3A `GEN_CNT`、`CORE_SLOT_CNT`：代际数量与每代预留的槽位数。
+8QkoWdfcAVUsuOM0aKwfTQ `SHORT_TAG_OFF`、`SHORT_GEN_OFF`、`SHORT_CORE_OFF`、`SHORT_PREFIX_LEN`：1-RTT 包内的前缀位置。
+xJhTwjmK0EuAh_qlmZMyAw `LONG_HEADER_BIT`、`is_long_header`：长头包判定。
+@README.md/en/RZpQWK7BMvMAnQ3MKZbRxA
+siDXEVAagwFFfBrBN_V9Ew [![crates.io](https://img.shields.io/crates/v/hio_quic_dcid.svg)](https://crates.io/crates/hio_quic_dcid) [![docs.rs](https://img.shields.io/docsrs/hio_quic_dcid)](https://docs.rs/crate/hio_quic_dcid) [![license](https://img.shields.io/badge/license-MulanPSL--2.0-blue.svg)](https://license.coscl.org.cn/MulanPSL2)
+l2_Q7yRQZb1HPxy9tZJYdw [![English](https://fastly.jsdelivr.net/npm/@i18n.site/svg@2.2.2/en.svg)](https://atomgit.com/anydb/hio-rpc/blob/main/quic_dcid/README.md) [![Simplified Chinese](https://fastly.jsdelivr.net/npm/@i18n.site/svg@2.2.2/zh.svg)](https://atomgit.com/anydb/hio-rpc/blob/main/quic_dcid/i18n/zh/README.md)
+PWmvBzSlmTYqfuc-Za9D3g # hio_quic_dcid
+F7-jrH5ZWRUbYc4QEu5HWA Single source of truth for the QUIC Destination Connection ID layout, shared between the userspace protocol stack and the eBPF `SK_REUSEPORT` hot-restart routing.
+Q3PXUJBjfjtzX34UkjlPQw Server-issued DCIDs carry the generation and worker core that own the connection; the router uses this to send 1-RTT packets back to the correct core. When a hot restart switches generations, packets for old connections are still delivered correctly. The crate defines only wire-format constants, the fixed tag prefix, and the `sock_index` mapping. It has no dependencies, so any layer can use it directly without pulling in a QUIC stack.
+ykyaPEHv5JEJ7VkDm-tLnw # Layout
+IdDYhTyiLhg1iKBLLETTHA Eight-byte server DCID:
+-9w3XWGQpR9Jr4AiCnrABA Byte 0: high nibble is the fixed magic value `0x4`, low nibble is the layout version `0x1`, combined as `DCID_TAG`.
+G7tFxaMlvCOqKV8sNBXLeA Byte 1: generation, value is `0` or `1`.
+fGc07zzwnZZlpRyZEz1OrQ Byte 2: worker core number.
+_f9-jEpAcvNdyzsHrYtyeQ Bytes 3–7: opaque suffix to the router, filled with random values by the QUIC stack to distinguish connections on the same core.
+x1X2aCYjsVU7XYwNhn9GVw Encoding and decoding only involve the leading three-byte tag prefix. `DcidRoute` is the routing view responsible for encoding and decoding the prefix and computing the index into the two-generation socket array. 1-RTT packets place this prefix after the first byte; callers read it at `SHORT_TAG_OFF`.
+BToVobQvOJ2eIicmbQg8UA # Usage
+tcViWnnpe7GAcwOmm6dJ8g ```rust
+r6pp7qQHw94GAy8XppvJJA use hio_quic_dcid::DcidRoute;
+OUTsP9SRY2iMCHWbnj-VXg // Encode the server DCID tag prefix.
+LLDtfCm4RsaYbO-Kqx-CxQ let route = DcidRoute::new(1, 9);
+SEadaoYkU55cS3CTnACTBg let prefix = route.encode_prefix();
+gu0dtNbd3x_FFMD1fyv2FQ // Decode the prefix, then map it to a socket slot.
+yoliZHIj1Zo33cTez7BFcg let mut raw = [0_u8; 8];
+ZoevVFlFFyn9ypJIbu00Sg raw[..prefix.len()].copy_from_slice(&prefix);
+CEOrKQHCM7vw41EY2ZK38g let parsed = DcidRoute::decode_prefix(&raw).expect("route");
+24O2RX0MZU4HGjvuKTBqIA assert_eq!(parsed, route);
+aJ-aHkcnHfBY0wTbQY73jg assert_eq!(parsed.sock_index(), 64 + 9);
+j9puHgaNvpb1sY_XsgqlVw ```
+chuYXfB1PfdE_QTkVw4REw # API
+rFoh_uRYlAKW8CGf6LQunw `DcidRoute`: `new`, `encode_prefix`, `decode_prefix`, `sock_index`.
+zXSQ3-dkKvYkhCiwl1y-rA `DCID_LEN`, `DCID_MAGIC`, `DCID_VER`, `DCID_TAG`, `SUFFIX_OFF`, `SUFFIX_LEN`: DCID layout constants.
+TDu9mQPYEr-b0glKSYEj3A `GEN_CNT`, `CORE_SLOT_CNT`: number of generations and slots reserved per generation.
+8QkoWdfcAVUsuOM0aKwfTQ `SHORT_TAG_OFF`, `SHORT_GEN_OFF`, `SHORT_CORE_OFF`, `SHORT_PREFIX_LEN`: prefix positions within a 1-RTT packet.
+xJhTwjmK0EuAh_qlmZMyAw `LONG_HEADER_BIT`, `is_long_header`: long-header detection.

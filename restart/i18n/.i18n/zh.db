@@ -1,0 +1,60 @@
+$kBd97k0EPwPP92xa0S-whg
+nHR8Hp07IC89m4bjQ0eEiw # hio_restart
+-7Axk50VylOYKFGaFr7_Pw hio 服务的零中断重启设施，不依赖 HTTP 层。
+NEQ6wRXpT_hfnyfol6uprQ crate 负责 `SK_REUSEPORT` 分流程序、QUIC DCID 世代布局、`SCM_RIGHTS` 监听交接与 `systemd` 就绪上报。服务端把监听套接字交给它，进程替换期间连接始终有人接受。
+_80e2-l1a72VuFQgP6SQvA # 核心特点
+I84krLxOJ8vXrAAyTxotDg 在任意平台构造并校验 `BPF_PROG_TYPE_SK_REUSEPORT` 分流程序。
+EqBHms-mpfqnx_EKx8DfsQ Linux 上的 `KernelRouter`：创建配置映射与双世代套接字映射，加载并挂载程序，切换 `active_gen`，并遵循 `net.ipv4.tcp_migrate_req`。
+KwGkcr66jJRx3zD2XQDaOA 通过 Unix 控制通道以 `SCM_RIGHTS` 交接监听描述符，旧实例收到确认后才排空。
+nzTo4aNPOs-laQMTkz09Hg `SdNotify` 向 `systemd` 上报 `READY=1`、`RELOADING=1`、`STOPPING=1`、`STATUS=` 与 `MAINPID=`。
+Rf6QYvEvg3Zc4T_1e6Y2Ew `hio_quic_dcid` 的路由视图在 QUIC 目标连接 ID 中编码 `(版本, 世代, 核)`，短头数据包因此回到持有其密钥的套接字。
+2AqL1YvZMPGqmwoPpIec-A `test-support` 特性只在测试构建中开放指令解释器，生产构建不编译解释器，也不暴露其接口。
+BToVobQvOJ2eIicmbQg8UA # 使用
+tcViWnnpe7GAcwOmm6dJ8g ```rust
+r6pp7qQHw94GAy8XppvJJA use hio_quic_dcid::DcidRoute;
+x3AR8ANHZ62os9zGptyXNg use hio_restart::{SdNotify, SdState};
+HSSQVFQ5i8NMhFhnjeigZA let route = DcidRoute::new(1, 3);
+AYI2RHAcz2Q5wm823uLAuw assert_eq!(DcidRoute::decode_prefix(&route.encode_prefix()), Some(route));
+X1ZgGFdGLozxk5rgi3xJkA SdNotify::from_env().notify(SdState::Ready)?;
+j9puHgaNvpb1sY_XsgqlVw ```
+chuYXfB1PfdE_QTkVw4REw # 接口
+vmwd_DN7itqZjRGJ_4qZ4w `DcidRoute`：由 `hio_quic_dcid` 提供，该 crate 同时持有分流程序链接的 DCID 布局常量；方法有 `new`、`encode_prefix`、`decode_prefix`、`sock_index`。
+7BXC3TkjZTn5gHCH7MsuDA `BpfInsn` 与 `BpfProg`：`reuseport_route`、`encode`、`validate`；`simulate` 仅在 `test-support` 下可用。
+Dg70xjqFVbgozwGJRXtivA `KernelRouter`：`create`、`from_fd_li`、`set_active_gen`、`set_core_cnt`、`insert_sock`、`remove_sock`、`clear_gen`、`attach`、`fd_li`、`slot_cnt`；`migrate_req_enabled` 与 `MIGRATE_REQ_HINT` 暴露内核提示。
+Y_ZLpyaQw9IlR_ehfne1Cw `SdNotify`：`from_env`、`at`、`notify`、`main_pid`、`notify_multi`、`status`、`is_enabled`。
+ClpNX5syV3dq9PzNgTVHjA 交接：`bind_ctrl`、`handoff_listener`、`recv_listener`、`recv_listener_li`、`recv_fd_li`、`send_fd_li`、`send_ack`、`recv_ack`、`encode_ctrl`、`decode_ctrl`。
+MMezgP1qVOSYlBBchsxh4w `CtrlKind`、`SdState` 与 `RestartError`。
+J99pXK-DfLiJpv_S1XvkvA # 内核路径
+M2Lo2rX01apWcabfK7cKkg 具备 `CAP_BPF` 与 `CAP_NET_ADMIN` 时，各工作核用 `SO_REUSEPORT` 绑定。`KernelRouter` 创建 `active_gen` 数组映射与双世代套接字映射，加载程序并挂到每个监听套接字。内核拒绝迁移型挂载类型时，加载器改用旧值重试。新实例填充空闲世代，切换 `active_gen`，再上报就绪；排空完成后用 `remove_sock` 与 `clear_gen` 清空旧世代。
+sdI0Z0bgWpZORkqESINd_A # 交接路径
+6DgVyFlXaSNZep7I4ho1Ig 缺少这些能力或在其他 Unix 主机上时，旧实例通过 Unix 控制通道以 `SCM_RIGHTS` 发送监听描述符。`bind_ctrl` 把控制套接字权限收紧到 `0600`。新实例接管描述符并确认，随后旧实例停止接受并排空在途连接。
+@README.md/en/kBd97k0EPwPP92xa0S-whg
+nHR8Hp07IC89m4bjQ0eEiw # hio_restart
+-7Axk50VylOYKFGaFr7_Pw Zero-downtime restart facility for the hio service, independent of the HTTP layer.
+NEQ6wRXpT_hfnyfol6uprQ The crate owns the `SK_REUSEPORT` dispatcher program, the QUIC DCID generation layout, `SCM_RIGHTS` listener handoff, and `systemd` readiness signaling. The service hands its listening sockets to it, so connections are always accepted during process replacement.
+_80e2-l1a72VuFQgP6SQvA # Core Features
+I84krLxOJ8vXrAAyTxotDg Construct and validate a `BPF_PROG_TYPE_SK_REUSEPORT` dispatcher on any platform.
+EqBHms-mpfqnx_EKx8DfsQ `KernelRouter` on Linux: creates the config map and the dual-generation socket map, loads and attaches the program, flips `active_gen`, and honors `net.ipv4.tcp_migrate_req`.
+KwGkcr66jJRx3zD2XQDaOA Hand off listener file descriptors over a Unix control channel via `SCM_RIGHTS`; the old instance drains only after receiving the ack.
+nzTo4aNPOs-laQMTkz09Hg `SdNotify` reports `READY=1`, `RELOADING=1`, `STOPPING=1`, `STATUS=`, and `MAINPID=` to `systemd`.
+Rf6QYvEvg3Zc4T_1e6Y2Ew The routing view of `hio_quic_dcid` encodes `(version, generation, core)` in the QUIC destination connection ID; short-header packets therefore return to the socket that holds their key.
+2AqL1YvZMPGqmwoPpIec-A The `test-support` feature exposes the instruction interpreter only in test builds; production builds neither compile the interpreter nor surface its API.
+BToVobQvOJ2eIicmbQg8UA # Usage
+tcViWnnpe7GAcwOmm6dJ8g ```rust
+r6pp7qQHw94GAy8XppvJJA use hio_quic_dcid::DcidRoute;
+x3AR8ANHZ62os9zGptyXNg use hio_restart::{SdNotify, SdState};
+HSSQVFQ5i8NMhFhnjeigZA let route = DcidRoute::new(1, 3);
+AYI2RHAcz2Q5wm823uLAuw assert_eq!(DcidRoute::decode_prefix(&route.encode_prefix()), Some(route));
+X1ZgGFdGLozxk5rgi3xJkA SdNotify::from_env().notify(SdState::Ready)?;
+j9puHgaNvpb1sY_XsgqlVw ```
+chuYXfB1PfdE_QTkVw4REw # API
+vmwd_DN7itqZjRGJ_4qZ4w `DcidRoute`: Provided by `hio_quic_dcid`, this crate also holds the DCID layout constants that the dispatcher links against; its methods are `new`, `encode_prefix`, `decode_prefix`, `sock_index`.
+7BXC3TkjZTn5gHCH7MsuDA `BpfInsn` and `BpfProg`: `reuseport_route`, `encode`, `validate`; `simulate` is available only under `test-support`.
+Dg70xjqFVbgozwGJRXtivA `KernelRouter`: `create`, `from_fd_li`, `set_active_gen`, `set_core_cnt`, `insert_sock`, `remove_sock`, `clear_gen`, `attach`, `fd_li`, `slot_cnt`; `migrate_req_enabled` and `MIGRATE_REQ_HINT` surface the kernel hint.
+Y_ZLpyaQw9IlR_ehfne1Cw `SdNotify`: `from_env`, `at`, `notify`, `main_pid`, `notify_multi`, `status`, `is_enabled`.
+ClpNX5syV3dq9PzNgTVHjA Handoff: `bind_ctrl`, `handoff_listener`, `recv_listener`, `recv_listener_li`, `recv_fd_li`, `send_fd_li`, `send_ack`, `recv_ack`, `encode_ctrl`, `decode_ctrl`.
+MMezgP1qVOSYlBBchsxh4w `CtrlKind`, `SdState`, and `RestartError`.
+J99pXK-DfLiJpv_S1XvkvA # Kernel Path
+M2Lo2rX01apWcabfK7cKkg When `CAP_BPF` and `CAP_NET_ADMIN` are available, each worker core binds with `SO_REUSEPORT`. `KernelRouter` creates the `active_gen` array map and the dual-generation socket map, loads the program, and attaches it to every listening socket. If the kernel rejects the migration-type attach, the loader retries with the legacy value. The new instance populates the idle generation, flips `active_gen`, then signals ready; once draining is complete, `remove_sock` and `clear_gen` clear the old generation.
+sdI0Z0bgWpZORkqESINd_A # Handoff Path
+6DgVyFlXaSNZep7I4ho1Ig When these capabilities are absent or on other Unix hosts, the old instance sends the listener file descriptor over a Unix control channel via `SCM_RIGHTS`. `bind_ctrl` tightens the control-socket permissions to `0600`. The new instance takes over the descriptor and acks; the old instance then stops accepting and drains in-flight connections.

@@ -1,0 +1,166 @@
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+use hio::{current_net_core, spawn_local};
+use hio_quic_core::{
+  dcid::Dcid,
+  packet::{EncodeCfg, PacketKind, encode_with},
+  protect::{PacketOpen, PacketSeal},
+};
+use hio_quic_dcid::{CORE_SLOT_CNT, DcidRoute};
+use hio_quic_plain::{PlainCfg, PlainEndpoint, PlainMode, PlainProtect};
+use hio_restart::{BpfProg, SimCtx};
+
+fn loopback() -> SocketAddr {
+  SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)
+}
+
+#[test]
+fn bpf_routes_plaintext_short_header_across_generations() {
+  let prog = BpfProg::reuseport_route(3, 4);
+  assert!(prog.validate().is_ok());
+
+  let p = PlainProtect::new(PlainMode::Crc32c);
+  let route_old = DcidRoute::new(0, 3);
+  let dcid_old = Dcid::from_suffix(route_old, [1, 2, 3, 4, 5]).encode();
+  let mut pkt = Vec::new();
+  encode_with(
+    &p,
+    &p,
+    true, // draining flag must NOT disturb BPF routing offsets
+    &EncodeCfg {
+      kind: PacketKind::Short,
+      dcid: &dcid_old,
+      scid: &[],
+      token: &[],
+      pn: 7,
+      pn_len: 2,
+      pad_to: 64,
+    },
+    b"hello",
+    &mut pkt,
+  )
+  .unwrap();
+
+  // Prepend an 8-byte synthetic UDP header as expected by `SimCtx`.
+  let mut udp_pkt = vec![0_u8; 8];
+  udp_pkt.extend_from_slice(&pkt);
+
+  // Even after active_gen flips to 1, existing gen-0 short-header packets stay on gen 0 core 3.
+  let slot = prog.simulate(&SimCtx {
+    ip_protocol: 17,
+    payload: &udp_pkt,
+    hash: 0x1234,
+    active_gen: 1,
+    core_cnt: 8,
+  });
+  assert_eq!(slot, Some(3));
+
+  // New gen-1 packet routes to gen 1 core 2.
+  let route_new = DcidRoute::new(1, 2);
+  let dcid_new = Dcid::from_suffix(route_new, [9, 8, 7, 6, 5]).encode();
+  let mut pkt2 = Vec::new();
+  encode_with(
+    &p,
+    &p,
+    false,
+    &EncodeCfg {
+      kind: PacketKind::Short,
+      dcid: &dcid_new,
+      scid: &[],
+      token: &[],
+      pn: 1,
+      pn_len: 2,
+      pad_to: 64,
+    },
+    b"hi",
+    &mut pkt2,
+  )
+  .unwrap();
+  let mut udp_pkt2 = vec![0_u8; 8];
+  udp_pkt2.extend_from_slice(&pkt2);
+  let slot2 = prog.simulate(&SimCtx {
+    ip_protocol: 17,
+    payload: &udp_pkt2,
+    hash: 0x1234,
+    active_gen: 1,
+    core_cnt: 8,
+  });
+  assert_eq!(slot2, Some(CORE_SLOT_CNT + 2));
+
+  // CRC32C rejects a flipped payload byte.
+  let mut body = b"hello\0\0\0\0".to_vec();
+  let tag = p.seal_in_place(1, b"hdr", &mut body[..5]).unwrap();
+  body[5..9].copy_from_slice(&tag);
+  assert!(p.open_in_place(1, b"hdr", &mut body).is_ok());
+  body[0] ^= 0x01;
+  assert!(p.open_in_place(1, b"hdr", &mut body).is_err());
+}
+
+#[hio::test]
+async fn multistream_roundtrip_and_graceful_drain() {
+  let srv_old = PlainEndpoint::bind(
+    current_net_core(),
+    loopback(),
+    PlainCfg::new(DcidRoute::new(0, 0)).with_mode(PlainMode::Crc32c),
+  )
+  .unwrap();
+  let old_addr = srv_old.local_addr().unwrap();
+
+  let srv_new = PlainEndpoint::bind(
+    current_net_core(),
+    loopback(),
+    PlainCfg::new(DcidRoute::new(1, 0)).with_mode(PlainMode::None),
+  )
+  .unwrap();
+  let new_addr = srv_new.local_addr().unwrap();
+
+  let old_task = spawn_local(async move {
+    let conn = srv_old.accept().await.unwrap();
+    let mut s1 = conn.accept_bidi().await.unwrap();
+    let mut s2 = conn.accept_bidi().await.unwrap();
+    // Enter drain mid-connection; in-flight streams must still complete.
+    srv_old.begin_drain();
+    let d1 = s1.read_to_end().await.unwrap();
+    let d2 = s2.read_to_end().await.unwrap();
+    s1.send_and_finish(&d1).await.unwrap();
+    s2.send_and_finish(&d2).await.unwrap();
+    assert!(srv_old.accept().await.is_err());
+  });
+
+  let new_task = spawn_local(async move {
+    let conn = srv_new.accept().await.unwrap();
+    let mut s = conn.accept_bidi().await.unwrap();
+    let d = s.read_to_end().await.unwrap();
+    s.send_and_finish(&d).await.unwrap();
+  });
+
+  let cli_old = PlainEndpoint::bind(
+    current_net_core(),
+    loopback(),
+    PlainCfg::new(DcidRoute::new(0, 1)).with_mode(PlainMode::Crc32c),
+  )
+  .unwrap();
+  let conn_old = cli_old.connect(old_addr).await.unwrap();
+  let mut s1 = conn_old.open_bidi().unwrap();
+  let mut s2 = conn_old.open_bidi().unwrap();
+  s1.send_and_finish(b"stream-one").await.unwrap();
+  s2.send_and_finish(b"stream-two").await.unwrap();
+  assert_eq!(s1.read_to_end().await.unwrap(), b"stream-one");
+  assert_eq!(s2.read_to_end().await.unwrap(), b"stream-two");
+  assert!(conn_old.is_peer_draining());
+
+  // New connection goes cleanly to generation 1 endpoint.
+  let cli_new = PlainEndpoint::bind(
+    current_net_core(),
+    loopback(),
+    PlainCfg::new(DcidRoute::new(1, 1)).with_mode(PlainMode::None),
+  )
+  .unwrap();
+  let conn_new = cli_new.connect(new_addr).await.unwrap();
+  let mut sn = conn_new.open_bidi().unwrap();
+  sn.send_and_finish(b"gen-one").await.unwrap();
+  assert_eq!(sn.read_to_end().await.unwrap(), b"gen-one");
+
+  let _ = old_task.await;
+  let _ = new_task.await;
+}

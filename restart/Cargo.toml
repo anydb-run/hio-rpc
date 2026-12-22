@@ -1,0 +1,81 @@
+
+[package]
+name = "hio_restart"
+version = "0.2.3"
+readme = "README.md"
+description = "Zero-downtime listener restart for hio: eBPF SK_REUSEPORT routing, SCM_RIGHTS handover and systemd sd_notify"
+keywords = ["restart", "bpf", "reuseport", "sd-notify", "zero-downtime"]
+categories = ["network-programming"]
+
+[package.edition]
+workspace = true
+
+[package.rust-version]
+workspace = true
+
+[package.license]
+workspace = true
+
+[package.repository]
+workspace = true
+
+[package.metadata.docs.rs]
+all-features = true
+
+[features]
+default = []
+test-support = []
+
+[lints]
+workspace = true
+
+[dependencies]
+sd_reload = "0.3.0"
+thiserror = "2.0.21"
+
+[dependencies.hio_exec]
+version = "0.2.4"
+path = "../../core/exec"
+features = ["std"]
+
+[dependencies.hio_quic_dcid]
+version = "0.1.1"
+path = "../quic_dcid"
+
+[dependencies.hio_trait]
+version = "0.2.2"
+path = "../../core/trait"
+features = ["std"]
+
+[target."cfg(unix)".dependencies]
+libc = "0.2.192"
+
+[target."cfg(unix)".dependencies.hio_buf]
+version = "0.2.4"
+path = "../../core/buf"
+
+[target."cfg(unix)".dependencies.hio_net]
+version = "0.2.0"
+path = "../../net/net"
+
+[target."cfg(unix)".dependencies.hio_tcp]
+version = "0.2.1"
+path = "../../net/tcp"
+
+[target."cfg(unix)".dependencies.hio_uds]
+version = "0.2.0"
+path = "../../net/uds"
+
+[dev-dependencies.hio]
+path = "../.."
+default-features = false
+features = ["tcp", "udp", "uds", "signal", "fs", "epoll", "uring"]
+version = "0.2.3"
+
+[dev-dependencies.hio_srv]
+path = "../../http/srv"
+version = "0.2.2"
+
+[dev-dependencies.hio_signal]
+path = "../../driver/signal"
+version = "0.2.0"

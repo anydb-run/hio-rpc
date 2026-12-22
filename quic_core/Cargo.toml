@@ -1,0 +1,38 @@
+
+[package]
+name = "hio_quic_core"
+version = "0.1.1"
+description = "Encryption-free RFC 9000/9002 QUIC transport core for hio: varint, frames, packet framing, flow control, CUBIC recovery, and DCID routing layout"
+keywords = ["quic", "transport", "rfc9000", "networking", "no-tls"]
+categories = ["network-programming", "asynchronous"]
+
+[package.edition]
+workspace = true
+
+[package.rust-version]
+workspace = true
+
+[package.license]
+workspace = true
+
+[package.repository]
+workspace = true
+
+[package.metadata.docs.rs]
+all-features = true
+
+[lints]
+workspace = true
+
+[dependencies]
+ihash = "0.3.0"
+thiserror = "2.0.21"
+
+[dependencies.hio_quic_dcid]
+version = "0.1.1"
+path = "../quic_dcid"
+
+[dependencies.hio_trait]
+version = "0.2.2"
+path = "../../core/trait"
+features = ["std"]

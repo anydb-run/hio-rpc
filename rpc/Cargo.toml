@@ -1,0 +1,50 @@
+
+[package]
+name = "hio_rpc"
+version = "0.2.1"
+description = "Per-core !Send multiplexed RPC framework over plaintext QUIC (hio_quic_plain) and icode binary serialization"
+keywords = ["rpc", "quic", "icode", "streaming", "networking"]
+categories = ["network-programming", "asynchronous"]
+
+[package.edition]
+workspace = true
+
+[package.rust-version]
+workspace = true
+
+[package.license]
+workspace = true
+
+[package.repository]
+workspace = true
+
+[package.metadata.docs.rs]
+all-features = true
+
+[lints]
+workspace = true
+
+[dependencies]
+icode = "0.4.0"
+ihash = "0.3.0"
+thiserror = "2.0.21"
+
+[dependencies.hio_exec]
+version = "0.2.4"
+path = "../../core/exec"
+
+[dependencies.hio_quic_core]
+version = "0.1.1"
+path = "../quic_core"
+
+[dependencies.hio_quic_plain]
+version = "0.1.2"
+path = "../quic_plain"
+
+[dependencies.hio_trait]
+version = "0.2.2"
+path = "../../core/trait"
+features = ["std"]
+
+[dev-dependencies]
+hio = { workspace = true, features = ["udp", "macro"] }

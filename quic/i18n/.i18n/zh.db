@@ -1,0 +1,160 @@
+$_E__5xGZVVojORc8NJ-HWA
+Gx3_Svpiz_YIVErkQGisvA [![license](https://img.shields.io/badge/license-MulanPSL--2.0-blue.svg)](https://license.coscl.org.cn/MulanPSL2)
+wrHBz5RYkVjX6jyspPJvaA [![English](https://fastly.jsdelivr.net/npm/@i18n.site/svg@2.2.2/en.svg)](https://atomgit.com/anydb/hio-rpc/blob/main/quic/README.md) [![简体中文](https://fastly.jsdelivr.net/npm/@i18n.site/svg@2.2.2/zh.svg)](https://atomgit.com/anydb/hio-rpc/blob/main/quic/i18n/zh/README.md)
+Q2e5VZMaypmXoSqOXarl2A # hio_quic
+ZsFD5ESI3PVuk9mBKHFTDA hio 的单核 QUIC 传输层，从协议字节开始自研。
+Fek8wLFVRPjARjr3jbkSng 它实现 RFC 9000 传输、RFC 9001 包保护与 RFC 9002 丢包恢复，不带自己的协议运行时。一个端点在一个核上持有一个 UDP 套接字；一条连接就是由数据报驱动的普通状态机，需要发包时由端点统一取出。TLS 1.3 密钥经 rustls 的 QUIC 接口产生，初始、握手与 1-RTT 密钥都不离开 `rustls-graviola-quic` 提供者。向上可承载 HTTP/3，向下可与热重启的 eBPF 路由对接。
+_80e2-l1a72VuFQgP6SQvA # 核心特点
+Pp2DpReezhX7CcHrfP4rAw RFC 9000 编解码：可变长整数、带重复与角色校验的传输参数、ACK 区间、流帧、流量控制、连接 ID、路径校验与关闭帧。
+nk7lH0-46VaixG-2tLe0TQ 帧与传输参数按加密级别校验：Initial 与 Handshake 空间只接受填充、Ping、ACK、CRYPTO 与传输层关闭帧；仅客户端或仅服务端的参数会被拒绝。
+DxT755t8KpB_ZlCmSdKLJA RFC 9001 包格式：Initial、0-RTT、Handshake 与 Retry 长头及完整性标签校验；短头支持 Key Phase 轮换并保留上一代密钥；包号截断与还原；头保护与 AEAD 载荷保护。
+ML6Vwd3zWfA_w_XOlhHeXQ 初始密钥按客户端目标连接 ID 与 v1 salt 推导；握手与应用密钥由 `rustls::quic::KeyChange` 装入；ALPN 与传输参数走同一份 rustls 配置。
+8YCIDsaC3zxBO-4gWyhYPw 客户端最多接受一次 Retry，校验完整性标签与连接 ID，并用新的初始密钥重放 ClientHello；版本协商、固定位与保留位检查补全握手防线。
+nL9cAFuycXuPDY00_sBxsw RFC 9002 恢复：RTT 估计会把对端上报的 ACK 延迟限制在其声明的上限内；包阈值与时间阈值丢包检测；丢包定时与带指数退避的探测超时；最小窗口为两个数据报的 CUBIC 拥塞避免；令牌桶平滑发送。ACK 中的 ECN 计数可解析，但本栈不协商 ECN。
+J5J4WCIOlRo04TaF4IQxbA 四类流共用一个 `ihash::HashMap`。接收端按不相交区间重组并合并相邻区间，重复、重叠、乱序与碎片帧都收敛为一条有序字节流；最终长度被改写时拒绝连接。
+DL7iB2DZSO_AHFmf71j5gQ 连接级与流级流量控制，应用消费字节后自动发送 `MAX_DATA` 与 `MAX_STREAM_DATA`；对端流关闭后两个方向都会补发 `MAX_STREAMS`。两个方向都已结束的流会从流表回收。
+vZzlahH04VTrexWgWTaAaA 接收路径按引用解码 STREAM 与 CRYPTO 载荷，只向重组缓冲复制一次；发送路径直接从应用缓冲区编码，丢包记录只保留流偏移与长度；发送与回收只触达有事件的流，热路径开销随活跃流而非流表规模增长。
+BNlVeOhgqy5TsHtFsTBtsA 每条流都支持 `finish`、`reset` 与 `stop_sending`，对端错误码会返回给应用。`QuicSendStream::stopped` 在没有待发数据时等待对端 `STOP_SENDING`。
+_YnqfoenVJV0DpdOloyjAA 每核一个 UDP 套接字：用 `UdpRecvBatch` 异步收包，用 `try_send_slice_batch` 批量发包；同一目的地址的前缀长度一致时用 `try_send_gso_vec` 合并发送。发送队列保持先进先出。
+CwxshiLP5ubvg3LZA813oQ 已发送的数据报缓冲在端点内复用，池容量有固定上界，突发结束后不会长期驻留。
+IYIgkYtYSJEqWLJucYtsXQ 服务端在验证客户端地址之前执行三倍抗放大限制；预算按数据报检查，收到 Handshake 包证明地址后立即解除。
+YOySOflY1rjxwpE8le6vMQ 路径迁移使用八字节 `PATH_CHALLENGE`。探测数据报填充到最小 Initial 长度，响应帧不重传；未应答的挑战在固定超时后清除；新路径验证成功后重置拥塞与 RTT 状态。
+FyYHXWnHvF-zROIMU3vXzg 未知连接 ID 可生成无状态重置；客户端依据对端传输参数中的令牌识别重置并关闭连接。
+tKqCMlZRSwJSJfeYXdY67g 通过 `hio_signal::ShutdownFlag` 两阶段关闭：不再接受新的 Initial 握手，存量连接继续排空，直到全部关闭或超过排空期限后由应用关闭；通知代际变化会立即唤醒事件循环。
+LrpctLjVJS8BYAlqYmqAYQ 八字节服务端连接 ID 布局为 `0x41`、代际、核号与随机后缀，与 `hio_restart` 的 eBPF `SK_REUSEPORT` 解码逐字节一致。
+FUjSdWX5QRplGnSFU0CTbw # 文件布局
+wVPIT4pOSrxPxustmUfLBQ `src/lib.rs`：模块声明与对外重导出。
+A3KmcvbdIQhoZUR1kpIvkA `src/error.rs`：错误类型，以及本栈主动抛出的传输错误码。
+JzFanXo947DUtH-FHw3m6g `src/varint.rs`：RFC 9000 可变长整数与定宽读取器。
+ZKj8CXcpRsunmK_ZFiX5Wg `src/dcid.rs`：基于共享热重启路由的服务端连接 ID，以及客户端随机连接 ID。
+j6yRip0IcfXrVUoVb6Y9bw `src/transport.rs`：传输参数的编码、解码与校验。
+p2S8pfxg-Vl-1dtjvZeuJQ `src/frame.rs`：核心帧编解码。
+ndsJOQnzZdu9d98xuviG4A `src/crypto/mod.rs`：初始密钥推导、rustls 握手桥接、1-RTT 密钥轮换、Retry 完整性标签、无状态重置令牌与随机源。
+uz-XTSv3CYIPU88XYPdnrw `src/crypto/suite.rs`：选用已发布的 `rustls-graviola-quic` 提供者，其 TLS 1.3 套件自带 QUIC 包保护与头保护。
+9QBHJNAPvQB5eNBhNVRHTA `src/packet.rs`：头部解析、包保护、包号压缩、Key Phase、版本协商与 Retry 编码。
+-jKXqjEFwwyCIBR6hsls5A `src/recovery.rs`：RTT 估计、按包号空间的丢包检测、CUBIC 与平滑发送。
+wBzC_geEoSeiAXtoJF8AQw `src/stream.rs`：流标识、发送缓冲、接收重组与单流流量控制。
+ukQ4r55Op6-EqaOHcZUmDg `src/conn/mod.rs`：连接状态、流表、流量控制窗口、路径状态与定时器。
+VKJxYCcTsw1UZVVTDh9ofQ `src/conn/recv.rs`：数据报分流、帧处理与接收侧状态机。
+BuekwtuHjibxGG2a1EPPow `src/conn/send.rs`：包号空间选择与载荷打包。
+Sb5P0wciSqTKQqRKlvWW3g `src/endpoint.rs`：单核事件循环、连接查找，以及批量或合并发送。
+-PJgdZuhe1cWBNREqJZqXw `src/handle.rs`：`QuicConn`、`QuicStream`、`QuicSendStream` 与 `QuicRecvStream`。
+fbrCXHdqJ9qBScX-bRmBMA `examples/echo.rs`：接受连接并回显双向流的服务端示例。
+BToVobQvOJ2eIicmbQg8UA # 使用
+tcViWnnpe7GAcwOmm6dJ8g ```rust
+8tiGnfzKW0YLRm_hBxMpew // 在当前核绑定一个 UDP 套接字，并创建服务端端点。
+foruL14PbzejNsUkAaSxqA let sock = UdpSock::bind(current_net_core(), addr).expect("绑定 UDP 套接字");
+krOl8nPKiCqbkzHCoWLx9Q let endpoint = Rc::new(
+G4HywyYnKCm6e-cyqpzqTA Endpoint::server(
+Ra6RnUOkAWtNczsfCECN2A sock,
+xsJ9M4kAHo5h7he6K-mugQ ServerCfg {
+yPAGR1f0CKCFJfu-59-aAA cfg: EndpointCfg::default().with_identity(DcidRoute::new(0, 0)),
+EYbAXW199nDuF2X7vEMpaA tls: sync::Arc::new(tls),
+RlEPt65V1iybz2I7r84x7w .expect("创建服务端端点"),
+xHvg8DVQwR0cuxeYvDJ4RQ // 用一个任务驱动所有连接。
+rWofWeIgJiEluySG4_Huew let flag = ShutdownFlag::new();
+K1ft2SHde-RoP5B5J-1PGg spawn_local({
+MTk9bpXbXXhocF6MvcL-Og let endpoint = Rc::clone(&endpoint);
+AWxGNm7Jj-MrmPShikhhXQ async move {
+DYPAJM8J8PVpADJjVdEXqA let _ = endpoint.run(&flag).await;
+3UgwmWJMrcX8-88Y_hCQvw // 握手完成后接受连接，并回显每条双向流。
+_fTAR8PwJTWwaaAJOG_5TA let conn = endpoint.accept().await.expect("接受连接");
+zmEpqXCUg7cE2fVkzq3_Qw while let Ok(stream) = conn.accept_bidi().await {
+fLE5SNbgcFFMUpOCsQAkOw let mut buf = vec![0_u8; 16 * 1024];
+BJx_PDIHhT35WYV1u_-KnQ loop {
+I5VaXVyRMXf08bZGbMMuXw let cnt = stream.recv(&mut buf).await.expect("接收");
+a2CTuGpU2AE2kq7UL1tuBw if cnt == 0 {
+RD4wEnhGzN0pEaRLziPG7w break;
+VsQThcZbX9DaAqhv-6g7uQ stream.send(&buf[..cnt]).await.expect("发送");
+mkyvsh2sBq7_LODXwY49Dw stream.finish().expect("结束发送");
+j9puHgaNvpb1sY_XsgqlVw ```
+hvIVzhccozdkB6A9Wn6Igw 完整服务端见 `examples/echo.rs`。客户端用 `Endpoint::client` 和 `ClientCfg` 创建端点，再调用 `Endpoint::connect`，之后使用同一套流接口。
+chuYXfB1PfdE_QTkVw4REw # 接口
+NzGr7wHOG_NHPrnxNFdIgg `Endpoint::server` 与 `Endpoint::client` 绑定策略和 TLS 配置；`Endpoint::run` 驱动事件循环；`Endpoint::accept` 等待服务端连接；`Endpoint::connect` 发起连接并等待握手；`Endpoint::local_addr` 返回套接字地址。
+RFWSk4hanlGU2uKU0NvXCg `QuicConn` 提供 `open_bidi`、`open_uni`、`accept_bidi`、`accept_uni`、`alpn_protocol`、`peer_addr`、`is_established`、`stat`、`reset_token`、`close_reason` 与 `close`。
+zKviSXkfc3PH3ybbiwmTgw `QuicStream` 提供 `send`、`recv`、`finish`、`reset`、`stop_sending`、`stopped`、`split`、`id` 与 `conn`。`QuicSendStream` 与 `QuicRecvStream` 是单向的两半。
+rrWi8uVOz_3fncMmtOZNpg `ConnStat` 报告收发字节、成功处理的数据报、创建的流与已验证的路径；`ConnStat::validated` 表示对端是否证明了地址。
+o7cGif9F0iNcmYoOmAerng # 热重启路由
+2HATBVui48_YKUUP890l7w 服务端连接 ID 为八字节：`0x41` 标识 hio 布局，接下来是代际、工作核号，最后五字节随机。1-RTT 短头包把该 ID 放在偏移 1 到 8，`hio_restart` 的 eBPF `SK_REUSEPORT` 程序因此读取包偏移 1、2、3 处的标签、代际与核号，选出同一个套接字槽位。重启期间仍在网络中的包，继续到达持有其密钥的进程与核。
+-HuqRz9hpjSPBXRYoDRO-Q # 测试
+OqXL27O0icMaQtR16-qdSA 测试逐字节校验 RFC 9001 附录 A 的 Initial 包、Retry 完整性标签，并经 QUIC 提供者校验 ChaCha20-Poly1305 短头向量；同时校验连接 ID 布局与内核解码偏移，覆盖重叠、重复与相邻帧的流重组。测试还会运行真实的客户端与服务端握手及 ALPN 协商，包括固定使用 AES-256-GCM 与 ChaCha20-Poly1305 的握手，传输超过初始流量控制与流窗口的多流数据，并通过丢弃和打乱数据报的代理验证恢复。测试还覆盖真实的 Retry 交换、CRYPTO 接收上限、帧与传输参数的空间规则、带填充探测包与超时的路径校验、1-RTT 密钥轮换、发送流停止通知、重置与停止传播、无状态重置以及关闭排空。
+@README.md/en/_E__5xGZVVojORc8NJ-HWA
+Gx3_Svpiz_YIVErkQGisvA [![license](https://img.shields.io/badge/license-MulanPSL--2.0-blue.svg)](https://license.coscl.org.cn/MulanPSL2)
+wrHBz5RYkVjX6jyspPJvaA [![English](https://fastly.jsdelivr.net/npm/@i18n.site/svg@2.2.2/en.svg)](https://atomgit.com/anydb/hio-rpc/blob/main/quic/README.md) [![Simplified Chinese](https://fastly.jsdelivr.net/npm/@i18n.site/svg@2.2.2/zh.svg)](https://atomgit.com/anydb/hio-rpc/blob/main/quic/i18n/zh/README.md)
+Q2e5VZMaypmXoSqOXarl2A # hio_quic
+ZsFD5ESI3PVuk9mBKHFTDA hio's single-core QUIC transport layer, built from the protocol bytes up.
+Fek8wLFVRPjARjr3jbkSng It implements RFC 9000 transport, RFC 9001 packet protection, and RFC 9002 loss recovery without its own protocol runtime. An endpoint holds a single UDP socket on one core; a connection is an ordinary datagram-driven state machine, with outgoing packets collected centrally by the endpoint when needed. TLS 1.3 keys are produced via rustls's QUIC interface — initial, handshake, and 1-RTT keys never leave the `rustls-graviola-quic` provider. Above it can carry HTTP/3; below it can interoperate with hot-restart eBPF routing.
+_80e2-l1a72VuFQgP6SQvA # Core Features
+Pp2DpReezhX7CcHrfP4rAw RFC 9000 codec: variable-length integers, transport parameters with duplicate and role validation, ACK ranges, stream frames, flow control, connection IDs, path validation, and close frames.
+nk7lH0-46VaixG-2tLe0TQ Frames and transport parameters are validated per encryption level: the Initial and Handshake spaces accept only PADDING, PING, ACK, CRYPTO, and transport-layer CONNECTION_CLOSE frames; client-only or server-only parameters are rejected.
+DxT755t8KpB_ZlCmSdKLJA RFC 9001 packet format: Initial, 0-RTT, Handshake, and Retry long headers with integrity tag validation; short headers support Key Phase rotation and retain the previous generation's keys; packet number truncation and restoration; header protection and AEAD payload protection.
+ML6Vwd3zWfA_w_XOlhHeXQ Initial keys are derived from the client's destination connection ID and the v1 salt; handshake and application keys are installed via `rustls::quic::KeyChange`; ALPN and transport parameters share the same rustls configuration.
+8YCIDsaC3zxBO-4gWyhYPw The client accepts at most one Retry, validates the integrity tag and connection ID, and replays ClientHello with fresh initial keys; version negotiation, fixed-bit, and reserved-bit checks complete the handshake defense.
+nL9cAFuycXuPDY00_sBxsw RFC 9002 recovery: RTT estimation clamps the peer's reported ACK delay to its declared maximum; packet-threshold and time-threshold loss detection; loss timer and probe timeout with exponential backoff; CUBIC congestion avoidance with a minimum window of two datagrams; token-bucket smooth sending. ECN counts in ACKs are parsed, but this stack does not negotiate ECN.
+J5J4WCIOlRo04TaF4IQxbA Four stream classes share a single `ihash::HashMap`. The receiver reassembles by disjoint intervals and merges adjacent ones; duplicates, overlaps, out-of-order, and fragmented frames all converge into a single ordered byte stream; if the final length is rewritten, the connection is rejected.
+DL7iB2DZSO_AHFmf71j5gQ Connection-level and stream-level flow control; `MAX_DATA` and `MAX_STREAM_DATA` are sent automatically after the application consumes bytes; `MAX_STREAMS` is issued in both directions after the peer closes a stream. Streams that have completed in both directions are reclaimed from the stream table.
+vZzlahH04VTrexWgWTaAaA The receive path decodes STREAM and CRYPTO payloads by reference, copying into the reassembly buffer only once; the send path encodes directly from application buffers, and loss records retain only stream offsets and lengths; sending and reclamation touch only streams with events, so hot-path cost scales with active streams rather than table size.
+BNlVeOhgqy5TsHtFsTBtsA Every stream supports `finish`, `reset`, and `stop_sending`; peer error codes are propagated to the application. `QuicSendStream::stopped` awaits the peer's `STOP_SENDING` when there is no pending data.
+_YnqfoenVJV0DpdOloyjAA One UDP socket per core: asynchronous batch receive via `UdpRecvBatch`, batch send via `try_send_slice_batch`; when the prefix length to the same destination is uniform, `try_send_gso_vec` is used for combined sends. The send queue maintains FIFO order.
+CwxshiLP5ubvg3LZA813oQ Sent datagram buffers are reused within the endpoint; the pool has a fixed capacity upper bound and does not linger after a burst subsides.
+IYIgkYtYSJEqWLJucYtsXQ The server enforces a 3× amplification limit before verifying the client address; the budget is checked per datagram, and is lifted immediately upon receiving a Handshake packet that proves the address.
+YOySOflY1rjxwpE8le6vMQ Path migration uses an eight-byte `PATH_CHALLENGE`. Probe datagrams are padded to the minimum Initial length; response frames are not retransmitted; unanswered challenges are cleared after a fixed timeout; on successful new-path validation, congestion and RTT state are reset.
+FyYHXWnHvF-zROIMU3vXzg Unknown connection IDs can trigger stateless resets; the client identifies a reset via the token in the peer's transport parameters and closes the connection.
+tKqCMlZRSwJSJfeYXdY67g Two-phase shutdown via `hio_signal::ShutdownFlag`: new Initial handshakes are no longer accepted, existing connections continue to drain until all are closed or the drain deadline expires, after which the application closes; a generation change in the notification immediately wakes the event loop.
+LrpctLjVJS8BYAlqYmqAYQ The eight-byte server connection ID layout is `0x41`, generation, core number, and a random suffix, byte-for-byte consistent with `hio_restart`'s eBPF `SK_REUSEPORT` decoding.
+FUjSdWX5QRplGnSFU0CTbw # File Layout
+wVPIT4pOSrxPxustmUfLBQ `src/lib.rs`: module declarations and public re-exports.
+A3KmcvbdIQhoZUR1kpIvkA `src/error.rs`: error types and the transport error codes this stack actively emits.
+JzFanXo947DUtH-FHw3m6g `src/varint.rs`: RFC 9000 variable-length integers and fixed-width readers.
+ZKj8CXcpRsunmK_ZFiX5Wg `src/dcid.rs`: server connection IDs based on shared hot-restart routing, and client random connection IDs.
+j6yRip0IcfXrVUoVb6Y9bw `src/transport.rs`: encoding, decoding, and validation of transport parameters.
+p2S8pfxg-Vl-1dtjvZeuJQ `src/frame.rs`: core frame codec.
+ndsJOQnzZdu9d98xuviG4A `src/crypto/mod.rs`: initial key derivation, rustls handshake bridging, 1-RTT key rotation, Retry integrity tags, stateless reset tokens, and the random source.
+uz-XTSv3CYIPU88XYPdnrw `src/crypto/suite.rs`: uses the published `rustls-graviola-quic` provider, whose TLS 1.3 suite ships with QUIC packet and header protection.
+9QBHJNAPvQB5eNBhNVRHTA `src/packet.rs`: header parsing, packet protection, packet number compression, Key Phase, version negotiation, and Retry encoding.
+-jKXqjEFwwyCIBR6hsls5A `src/recovery.rs`: RTT estimation, loss detection per packet-number space, CUBIC, and smooth sending.
+wBzC_geEoSeiAXtoJF8AQw `src/stream.rs`: stream identifiers, send buffers, receive reassembly, and per-stream flow control.
+ukQ4r55Op6-EqaOHcZUmDg `src/conn/mod.rs`: connection state, flow table, flow-control window, path state, and timers.
+VKJxYCcTsw1UZVVTDh9ofQ `src/conn/recv.rs`: datagram demultiplexing, frame processing, and the receive-side state machine.
+BuekwtuHjibxGG2a1EPPow `src/conn/send.rs`: packet-number-space selection and payload packing.
+Sb5P0wciSqTKQqRKlvWW3g `src/endpoint.rs`: single-core event loop, connection lookup, and batched or coalesced sending.
+-PJgdZuhe1cWBNREqJZqXw `src/handle.rs`: `QuicConn`, `QuicStream`, `QuicSendStream`, and `QuicRecvStream`.
+fbrCXHdqJ9qBScX-bRmBMA `examples/echo.rs`: a server example that accepts connections and echoes bidirectional streams.
+BToVobQvOJ2eIicmbQg8UA # Usage
+tcViWnnpe7GAcwOmm6dJ8g ```rust
+8tiGnfzKW0YLRm_hBxMpew // Bind a UDP socket to the current core and create a server endpoint.
+foruL14PbzejNsUkAaSxqA let sock = UdpSock::bind(current_net_core(), addr).expect("bind UDP socket");
+krOl8nPKiCqbkzHCoWLx9Q let endpoint = Rc::new(
+G4HywyYnKCm6e-cyqpzqTA Endpoint::server(
+Ra6RnUOkAWtNczsfCECN2A sock,
+xsJ9M4kAHo5h7he6K-mugQ ServerCfg {
+yPAGR1f0CKCFJfu-59-aAA cfg: EndpointCfg::default().with_identity(DcidRoute::new(0, 0)),
+EYbAXW199nDuF2X7vEMpaA tls: sync::Arc::new(tls),
+RlEPt65V1iybz2I7r84x7w .expect("create server endpoint"),
+xHvg8DVQwR0cuxeYvDJ4RQ // Drive all connections with a single task.
+rWofWeIgJiEluySG4_Huew let flag = ShutdownFlag::new();
+K1ft2SHde-RoP5B5J-1PGg spawn_local({
+MTk9bpXbXXhocF6MvcL-Og let endpoint = Rc::clone(&endpoint);
+AWxGNm7Jj-MrmPShikhhXQ async move {
+DYPAJM8J8PVpADJjVdEXqA let _ = endpoint.run(&flag).await;
+3UgwmWJMrcX8-88Y_hCQvw // After the handshake completes, accept the connection and echo each bidirectional stream.
+_fTAR8PwJTWwaaAJOG_5TA let conn = endpoint.accept().await.expect("accept connection");
+zmEpqXCUg7cE2fVkzq3_Qw while let Ok(stream) = conn.accept_bidi().await {
+fLE5SNbgcFFMUpOCsQAkOw let mut buf = vec![0_u8; 16 * 1024];
+BJx_PDIHhT35WYV1u_-KnQ loop {
+I5VaXVyRMXf08bZGbMMuXw let cnt = stream.recv(&mut buf).await.expect("receive");
+a2CTuGpU2AE2kq7UL1tuBw if cnt == 0 {
+RD4wEnhGzN0pEaRLziPG7w break;
+VsQThcZbX9DaAqhv-6g7uQ stream.send(&buf[..cnt]).await.expect("send");
+mkyvsh2sBq7_LODXwY49Dw stream.finish().expect("finish sending");
+j9puHgaNvpb1sY_XsgqlVw ```
+hvIVzhccozdkB6A9Wn6Igw See `examples/echo.rs` for the complete server. Clients create an endpoint using `Endpoint::client` and `ClientCfg`, then call `Endpoint::connect` and use the same stream interface afterward.
+chuYXfB1PfdE_QTkVw4REw # Interface
+NzGr7wHOG_NHPrnxNFdIgg `Endpoint::server` and `Endpoint::client` handle binding policies and TLS configuration; `Endpoint::run` drives the event loop; `Endpoint::accept` waits for incoming server connections; `Endpoint::connect` initiates a connection and waits for the handshake; `Endpoint::local_addr` returns the socket address.
+RFWSk4hanlGU2uKU0NvXCg `QuicConn` provides `open_bidi`, `open_uni`, `accept_bidi`, `accept_uni`, `alpn_protocol`, `peer_addr`, `is_established`, `stat`, `reset_token`, `close_reason`, and `close`.
+zKviSXkfc3PH3ybbiwmTgw `QuicStream` provides `send`, `recv`, `finish`, `reset`, `stop_sending`, `stopped`, `split`, `id`, and `conn`. `QuicSendStream` and `QuicRecvStream` are the two halves of a unidirectional stream.
+rrWi8uVOz_3fncMmtOZNpg `ConnStat` reports bytes sent and received, successfully processed datagrams, created streams, and validated paths; `ConnStat::validated` indicates whether the peer has proven its address.
+o7cGif9F0iNcmYoOmAerng # Hot-restart routing
+2HATBVui48_YKUUP890l7w The server connection ID is eight bytes: `0x41` identifies the hio layout, followed by the generation number, the worker core number, and five random bytes. A 1-RTT short-header packet places this ID at offsets 1 through 8. The `hio_restart` eBPF `SK_REUSEPORT` program therefore reads the tag, generation, and core number at packet offsets 1, 2, and 3, and selects the same socket slot. Packets still in the network during a restart continue to reach the process and core that hold their keys.
+-HuqRz9hpjSPBXRYoDRO-Q # Testing
+OqXL27O0icMaQtR16-qdSA Tests verify byte-by-byte the Initial packet and Retry integrity tag in Appendix A of RFC 9001, and validate ChaCha20-Poly1305 short-header vectors through the QUIC provider. They also verify the connection ID layout and kernel decoding offsets, covering stream reassembly for overlapping, duplicate, and adjacent frames. The tests also run actual client-server handshakes and ALPN negotiations, including handshakes that pin AES-256-GCM and ChaCha20-Poly1305, transmit multi-stream data exceeding the initial flow-control and stream windows, and validate recovery through a proxy that drops and scrambles datagrams. The tests further cover actual Retry exchanges, CRYPTO receive limits, space rules for frames and transport parameters, path validation with padding probes and timeouts, 1-RTT key rotation

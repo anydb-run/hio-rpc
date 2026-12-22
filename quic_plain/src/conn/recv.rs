@@ -1,0 +1,530 @@
+//! Receive path for plaintext QUIC connections: ACK tracking, loss/ACK
+//! dispatch, bounded stream reassembly, and flow-control frame handling.
+
+use std::{
+  collections::BTreeSet,
+  net::SocketAddr,
+  time::{Duration, Instant},
+};
+
+use hio_quic_core::{
+  error::Error,
+  frame::{self, AckRange, Frame, FrameRef},
+  packet::{KEY_PHASE_BIT, SPACE_DATA},
+  stream::MAX_SEND_BUF,
+  varint::Reader,
+};
+
+use super::{
+  CloseKind, ConnPhase, ConnState, MAX_ACK_RANGES, MAX_RECV_PN_SPAN, MAX_RECV_PN_TRACK, StreamEntry,
+};
+
+/// Builds descending contiguous `AckRange` entries capped at `max_ranges`.
+pub(crate) fn build_ack_ranges(set: &BTreeSet<u64>, max_ranges: usize) -> Vec<AckRange> {
+  let mut out = Vec::new();
+  let mut it = set.iter().rev().copied();
+  let Some(first) = it.next() else {
+    return out;
+  };
+  let mut smallest = first;
+  let mut largest = first;
+  for pn in it {
+    if pn + 1 == smallest {
+      smallest = pn;
+      continue;
+    }
+    out.push(AckRange { smallest, largest });
+    if out.len() >= max_ranges {
+      return out;
+    }
+    smallest = pn;
+    largest = pn;
+  }
+  out.push(AckRange { smallest, largest });
+  out
+}
+
+/// Parsed metadata for an incoming 1-RTT short-header packet.
+pub(crate) struct ShortPkt<'a> {
+  pub(crate) now: Instant,
+  pub(crate) first: u8,
+  pub(crate) pn: u64,
+  pub(crate) payload: &'a [u8],
+  pub(crate) from: SocketAddr,
+  pub(crate) endpoint_draining: bool,
+}
+
+/// Decoded incoming `STREAM` frame with connection receive context.
+struct StreamFrameIn<'a> {
+  now: Instant,
+  id: u64,
+  offset: u64,
+  fin: bool,
+  data: &'a [u8],
+  endpoint_draining: bool,
+}
+
+impl ConnState {
+  /// Records a received packet number and returns `true` if out of order.
+  fn record_recv_pn(&mut self, space: usize, pn: u64, now: Instant) -> bool {
+    let prev = self.largest_recv[space];
+    let out_of_order = match prev {
+      Some(max_pn) if pn > max_pn => {
+        self.largest_recv[space] = Some(pn);
+        self.ack_base[space] = now;
+        pn > max_pn + 1
+      }
+      Some(max_pn) => pn < max_pn,
+      None => {
+        self.largest_recv[space] = Some(pn);
+        self.ack_base[space] = now;
+        false
+      }
+    };
+    let set = &mut self.recv_pn[space];
+    set.insert(pn);
+    if let Some(largest) = self.largest_recv[space] {
+      let floor = largest.saturating_sub(MAX_RECV_PN_SPAN);
+      while let Some(&first) = set.first() {
+        if first < floor || set.len() > MAX_RECV_PN_TRACK {
+          set.pop_first();
+        } else {
+          break;
+        }
+      }
+    }
+    out_of_order
+  }
+
+  /// Processes one authenticated 1-RTT short-header packet.
+  pub(crate) fn on_short_packet(&mut self, pkt: ShortPkt<'_>) {
+    let ShortPkt {
+      now,
+      first,
+      pn,
+      payload,
+      from,
+      endpoint_draining,
+    } = pkt;
+    self.last_activity = now;
+    self.peer_addr = from;
+    if self.phase == ConnPhase::Closing {
+      // Reply at most once per 10 ms to avoid close-packet reflection storms.
+      if self
+        .last_close_sent
+        .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_millis(10))
+      {
+        self.close_sent = false;
+      }
+      return;
+    }
+    if self.phase == ConnPhase::Closed {
+      return;
+    }
+    if self.is_server && !self.recovery.handshake_confirmed {
+      self.recovery.confirm_handshake();
+    }
+    if !self.is_server && first & KEY_PHASE_BIT != 0 {
+      self.peer_draining = true;
+    }
+
+    let out_of_order = self.record_recv_pn(SPACE_DATA, pn, now);
+    let mut ack_eliciting = false;
+    let mut rd = Reader::new(payload);
+    while rd.remaining() > 0 {
+      let fr = match frame::decode_ref(&mut rd) {
+        Ok(fr) => fr,
+        Err(err) => {
+          self.close_with_error(&err, now, true);
+          return;
+        }
+      };
+      match fr {
+        FrameRef::Owned(Frame::Padding) => {}
+        FrameRef::Owned(Frame::Ping) => ack_eliciting = true,
+        FrameRef::Owned(Frame::HandshakeDone) => {
+          ack_eliciting = true;
+          self.recovery.confirm_handshake();
+        }
+        FrameRef::Owned(Frame::Ack { delay, range_li }) => {
+          let delay_dur = Duration::from_micros(delay.saturating_mul(8));
+          self.on_ack_frame(now, SPACE_DATA, &range_li, delay_dur);
+        }
+        FrameRef::Stream {
+          id,
+          offset,
+          fin,
+          data,
+        } => {
+          ack_eliciting = true;
+          if !self.on_stream_frame(StreamFrameIn {
+            now,
+            id,
+            offset,
+            fin,
+            data,
+            endpoint_draining,
+          }) {
+            return;
+          }
+        }
+        FrameRef::Owned(Frame::MaxData(max)) => {
+          ack_eliciting = true;
+          if max > self.conn_send_max {
+            self.conn_send_max = max;
+            self.conn_blocked_at = None;
+            let ids: Vec<u64> = self
+              .stream_map
+              .iter()
+              .filter(|(_, st)| st.send.has_new() && st.send.sent_off < st.send.max_data)
+              .map(|(&id, _)| id)
+              .collect();
+            for id in ids {
+              self.queue_send(id);
+              if let Some(st) = self.stream_map.get_mut(&id) {
+                st.send_waker.wake();
+              }
+            }
+          }
+        }
+        FrameRef::Owned(Frame::MaxStreamData { id, max }) => {
+          ack_eliciting = true;
+          let wake = self.stream_map.get_mut(&id).is_some_and(|st| {
+            if max > st.send.max_data {
+              st.send.max_data = max;
+              st.send.blocked_at = None;
+              st.send_waker.wake();
+              st.send.has_new()
+            } else {
+              false
+            }
+          });
+          if wake {
+            self.queue_send(id);
+          }
+        }
+        FrameRef::Owned(Frame::ResetStream {
+          id,
+          code,
+          final_size,
+        }) => {
+          ack_eliciting = true;
+          if !self.on_reset_stream(now, id, code, final_size) {
+            return;
+          }
+        }
+        FrameRef::Owned(Frame::StopSending { id, code }) => {
+          ack_eliciting = true;
+          self.on_stop_sending(id, code);
+        }
+        FrameRef::Owned(Frame::DataBlocked(_)) => {
+          ack_eliciting = true;
+          if self.conn_recv_max > self.conn_recv_hi {
+            self.ctrl_li.push_back(Frame::MaxData(self.conn_recv_max));
+          }
+        }
+        FrameRef::Owned(Frame::StreamDataBlocked { id, .. }) => {
+          ack_eliciting = true;
+          if let Some(st) = self.stream_map.get(&id) {
+            self.ctrl_li.push_back(Frame::MaxStreamData {
+              id,
+              max: st.recv.max_data,
+            });
+          }
+        }
+        FrameRef::Owned(Frame::ConnectionClose { .. }) => {
+          self.close_with_kind(CloseKind::Closed, now, false);
+          return;
+        }
+        _ => {
+          ack_eliciting = true;
+        }
+      }
+    }
+
+    if ack_eliciting {
+      self.ack_pending[SPACE_DATA] = true;
+      self.ack_eliciting_since_ack[SPACE_DATA] =
+        self.ack_eliciting_since_ack[SPACE_DATA].saturating_add(1);
+      if out_of_order || self.ack_eliciting_since_ack[SPACE_DATA] >= 2 {
+        self.ack_deadline = Some(now);
+      } else {
+        self
+          .ack_deadline
+          .get_or_insert(now + self.cfg.max_ack_delay);
+      }
+    }
+  }
+
+  /// Processes an ACK frame, retiring acknowledged data and requeuing lost frames.
+  fn on_ack_frame(&mut self, now: Instant, space: usize, range_li: &[AckRange], delay: Duration) {
+    let outcome = self.recovery.on_ack(now, space, range_li, delay);
+    for frame in outcome.acked {
+      if let Frame::StreamRef {
+        id,
+        offset,
+        len,
+        fin,
+      } = frame
+      {
+        let end = offset.saturating_add(len);
+        if let Some(st) = self.stream_map.get_mut(&id) {
+          st.send.on_ack(offset, end);
+          if fin {
+            st.send.fin_acked = true;
+          }
+          if st.send.buf.len() < MAX_SEND_BUF {
+            st.send_waker.wake();
+          }
+        }
+        self.try_reclaim_stream(id);
+      }
+    }
+    for frame in outcome.lost {
+      self.requeue_lost(space, frame);
+    }
+  }
+
+  /// Enqueues a lost frame back into `retry_li`, skipping already-retired data.
+  pub(crate) fn requeue_lost(&mut self, space: usize, frame: Frame) {
+    match frame {
+      Frame::StreamRef {
+        id,
+        offset,
+        len,
+        fin,
+      } => {
+        let keep = self.stream_map.get(&id).is_some_and(|st| {
+          if st.send.reset.is_some() {
+            return false;
+          }
+          let end = offset.saturating_add(len);
+          let has_unacked_bytes = end > st.send.acked_off;
+          let has_unacked_fin = fin && !st.send.fin_acked;
+          has_unacked_bytes || has_unacked_fin
+        });
+        if keep {
+          self.retry_li[space].push_back(Frame::StreamRef {
+            id,
+            offset,
+            len,
+            fin,
+          });
+        }
+      }
+      Frame::ResetStream { .. }
+      | Frame::StopSending { .. }
+      | Frame::MaxData(_)
+      | Frame::MaxStreamData { .. }
+      | Frame::DataBlocked(_)
+      | Frame::StreamDataBlocked { .. }
+      | Frame::HandshakeDone => {
+        self.retry_li[space].push_back(frame);
+      }
+      _ => {}
+    }
+  }
+
+  /// Validates and inserts one incoming `STREAM` frame with bounded reassembly.
+  fn on_stream_frame(&mut self, frame: StreamFrameIn<'_>) -> bool {
+    let StreamFrameIn {
+      now,
+      id,
+      offset,
+      fin,
+      data,
+      endpoint_draining,
+    } = frame;
+    if (id & 0x2) != 0 {
+      self.close_with_error(&Error::StreamState, now, true);
+      return false;
+    }
+    let peer_initiated = if self.is_server {
+      (id & 0x1) == 0
+    } else {
+      (id & 0x1) == 1
+    };
+    if self.is_reclaimed(id) {
+      return true;
+    }
+    let is_new = !self.stream_map.contains_key(&id);
+    if is_new {
+      if !peer_initiated {
+        self.close_with_error(&Error::StreamState, now, true);
+        return false;
+      }
+      if self.is_server && endpoint_draining {
+        self.ctrl_li.push_back(Frame::StopSending { id, code: 0 });
+        return true;
+      }
+      if id / 4 >= self.cfg.max_streams_bidi {
+        self.close_with_error(&Error::StreamLimit, now, true);
+        return false;
+      }
+      self.stream_map.insert(
+        id,
+        StreamEntry::new(self.peer_stream_max, self.cfg.stream_window),
+      );
+      self.accept_q.push_back(id);
+      self.accept_wakers.wake_all();
+    }
+
+    let Some(end) = offset.checked_add(data.len() as u64) else {
+      self.close_with_error(&Error::Protocol("stream offset overflow"), now, true);
+      return false;
+    };
+
+    let (prev_hi, max_data, skip_buf, existing_final) = {
+      let Some(st) = self.stream_map.get(&id) else {
+        return true;
+      };
+      (
+        st.recv.recv_hi,
+        st.recv.max_data,
+        st.recv.stop_sent || st.recv.reset.is_some(),
+        st.recv.asm.final_size,
+      )
+    };
+
+    if end > max_data {
+      self.close_with_error(&Error::FlowControl, now, true);
+      return false;
+    }
+    if end > prev_hi {
+      let delta = end - prev_hi;
+      let Some(new_conn_hi) = self.conn_recv_hi.checked_add(delta) else {
+        self.close_with_error(&Error::FlowControl, now, true);
+        return false;
+      };
+      if new_conn_hi > self.conn_recv_max {
+        self.close_with_error(&Error::FlowControl, now, true);
+        return false;
+      }
+      self.conn_recv_hi = new_conn_hi;
+    }
+
+    if skip_buf {
+      if let Some(final_size) = existing_final
+        && (end > final_size || (fin && end != final_size))
+      {
+        self.close_with_error(&Error::FinalSize, now, true);
+        return false;
+      }
+      if fin && end < prev_hi {
+        self.close_with_error(&Error::FinalSize, now, true);
+        return false;
+      }
+      if let Some(st) = self.stream_map.get_mut(&id) {
+        st.recv.recv_hi = st.recv.recv_hi.max(end);
+        if fin {
+          st.recv.asm.final_size = Some(end);
+        }
+      }
+      self.try_reclaim_stream(id);
+      return true;
+    }
+
+    let insert_res = {
+      let Some(st) = self.stream_map.get_mut(&id) else {
+        return true;
+      };
+      let res = st.recv.asm.insert(offset, data, fin);
+      if res.is_ok() {
+        st.recv.recv_hi = st.recv.recv_hi.max(end);
+        st.recv_waker.wake();
+      }
+      res
+    };
+    if let Err(err) = insert_res {
+      self.close_with_error(&err, now, true);
+      return false;
+    }
+    self.try_reclaim_stream(id);
+    true
+  }
+
+  /// Handles a peer `RESET_STREAM` frame.
+  fn on_reset_stream(&mut self, now: Instant, id: u64, code: u64, final_size: u64) -> bool {
+    if self.is_reclaimed(id) {
+      return true;
+    }
+    let Some(st) = self.stream_map.get_mut(&id) else {
+      return true;
+    };
+    if final_size > st.recv.max_data {
+      self.close_with_error(&Error::FlowControl, now, true);
+      return false;
+    }
+    if final_size < st.recv.recv_hi
+      || st
+        .recv
+        .asm
+        .final_size
+        .is_some_and(|existing| existing != final_size)
+    {
+      self.close_with_error(&Error::FinalSize, now, true);
+      return false;
+    }
+    let delta = final_size.saturating_sub(st.recv.recv_hi);
+    if self.conn_recv_hi.saturating_add(delta) > self.conn_recv_max {
+      self.close_with_error(&Error::FlowControl, now, true);
+      return false;
+    }
+    self.conn_recv_hi = self.conn_recv_hi.saturating_add(delta);
+    st.recv.recv_hi = final_size;
+    st.recv.asm = Default::default();
+    st.recv.asm.final_size = Some(final_size);
+    st.recv.reset = Some(code);
+    st.recv_waker.wake();
+    self.try_reclaim_stream(id);
+    true
+  }
+
+  /// Handles a peer `STOP_SENDING` frame by truncating unsent data and emitting `RESET_STREAM`.
+  fn on_stop_sending(&mut self, id: u64, code: u64) {
+    if self.is_reclaimed(id) {
+      return;
+    }
+    let mut emit_reset = None;
+    if let Some(st) = self.stream_map.get_mut(&id) {
+      st.send.stop_sending = Some(code);
+      st.send.truncate_unsent();
+      if st.send.reset.is_none() {
+        st.send.reset = Some(code);
+        emit_reset = Some(st.send.sent_off);
+      }
+      st.send_waker.wake();
+    }
+    if let Some(final_size) = emit_reset {
+      self.ctrl_li.push_back(Frame::ResetStream {
+        id,
+        code,
+        final_size,
+      });
+    }
+    self.try_reclaim_stream(id);
+  }
+}
+
+/// Helper building an `ACK` frame for `space`, resetting pending state.
+pub(crate) fn take_ack_frame(conn: &mut ConnState, now: Instant, space: usize) -> Option<Frame> {
+  if !conn.ack_pending[space] || conn.recv_pn[space].is_empty() {
+    return None;
+  }
+  let range_li = build_ack_ranges(&conn.recv_pn[space], MAX_ACK_RANGES);
+  if range_li.is_empty() {
+    return None;
+  }
+  let delay_us = now
+    .saturating_duration_since(conn.ack_base[space])
+    .as_micros() as u64;
+  conn.ack_pending[space] = false;
+  conn.ack_eliciting_since_ack[space] = 0;
+  if space == SPACE_DATA {
+    conn.ack_deadline = None;
+  }
+  Some(Frame::Ack {
+    delay: delay_us / 8,
+    range_li,
+  })
+}

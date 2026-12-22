@@ -1,0 +1,27 @@
+
+[package]
+name = "hio_quic_dcid"
+version = "0.1.1"
+readme = "README.md"
+description = "QUIC destination connection ID routing layout shared by the userspace stack and the eBPF restart router"
+keywords = ["quic", "dcid", "bpf", "routing"]
+categories = ["network-programming"]
+
+[package.edition]
+workspace = true
+
+[package.rust-version]
+workspace = true
+
+[package.license]
+workspace = true
+
+
+[package.repository]
+workspace = true
+
+[package.metadata.docs.rs]
+all-features = true
+
+[lints]
+workspace = true
