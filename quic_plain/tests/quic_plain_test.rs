@@ -1,6 +1,50 @@
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::{
+  cell::RefCell,
+  future::Future,
+  net::{IpAddr, Ipv4Addr, SocketAddr},
+  rc::Rc,
+};
 
-use hio::{current_net_core, spawn_local};
+use hio_exec::{Executor, spawn_local};
+#[cfg(target_os = "linux")]
+use hio_linux::LinuxDriver as PlatDriver;
+#[cfg(target_os = "macos")]
+use hio_mac::MacDriver as PlatDriver;
+use hio_net::NetCore;
+use hio_trait::DriverCfg;
+
+thread_local! {
+  static CURRENT_NET: RefCell<Option<NetCore<PlatDriver>>> = const { RefCell::new(None) };
+}
+
+struct NetGuard(Option<NetCore<PlatDriver>>);
+
+impl Drop for NetGuard {
+  fn drop(&mut self) {
+    let prev = self.0.take();
+    CURRENT_NET.with(|slot| {
+      *slot.borrow_mut() = prev;
+    });
+  }
+}
+
+fn run<F: Future>(fut: F) -> F::Output {
+  let (driver, _wake) = PlatDriver::new(&DriverCfg::new()).expect("native driver");
+  let core = NetCore::new(Rc::clone(&driver));
+  let prev = CURRENT_NET.with(|slot| slot.borrow_mut().replace(core));
+  let _guard = NetGuard(prev);
+  Executor::new(driver).block_on(fut)
+}
+
+fn current_net_core() -> NetCore<PlatDriver> {
+  CURRENT_NET.with(|slot| {
+    slot
+      .borrow()
+      .as_ref()
+      .expect("current_net_core called outside run")
+      .clone()
+  })
+}
 use hio_quic_core::{
   dcid::Dcid,
   packet::{EncodeCfg, PacketKind, encode_with},
@@ -96,71 +140,73 @@ fn bpf_routes_plaintext_short_header_across_generations() {
   assert!(p.open_in_place(1, b"hdr", &mut body).is_err());
 }
 
-#[hio::test]
-async fn multistream_roundtrip_and_graceful_drain() {
-  let srv_old = PlainEndpoint::bind(
-    current_net_core(),
-    loopback(),
-    PlainCfg::new(DcidRoute::new(0, 0)).with_mode(PlainMode::Crc32c),
-  )
-  .unwrap();
-  let old_addr = srv_old.local_addr().unwrap();
+#[test]
+fn multistream_roundtrip_and_graceful_drain() {
+  run(async {
+    let srv_old = PlainEndpoint::bind(
+      current_net_core(),
+      loopback(),
+      PlainCfg::new(DcidRoute::new(0, 0)).with_mode(PlainMode::Crc32c),
+    )
+    .unwrap();
+    let old_addr = srv_old.local_addr().unwrap();
 
-  let srv_new = PlainEndpoint::bind(
-    current_net_core(),
-    loopback(),
-    PlainCfg::new(DcidRoute::new(1, 0)).with_mode(PlainMode::None),
-  )
-  .unwrap();
-  let new_addr = srv_new.local_addr().unwrap();
+    let srv_new = PlainEndpoint::bind(
+      current_net_core(),
+      loopback(),
+      PlainCfg::new(DcidRoute::new(1, 0)).with_mode(PlainMode::None),
+    )
+    .unwrap();
+    let new_addr = srv_new.local_addr().unwrap();
 
-  let old_task = spawn_local(async move {
-    let conn = srv_old.accept().await.unwrap();
-    let mut s1 = conn.accept_bidi().await.unwrap();
-    let mut s2 = conn.accept_bidi().await.unwrap();
-    // Enter drain mid-connection; in-flight streams must still complete.
-    srv_old.begin_drain();
-    let d1 = s1.read_to_end().await.unwrap();
-    let d2 = s2.read_to_end().await.unwrap();
-    s1.send_and_finish(&d1).await.unwrap();
-    s2.send_and_finish(&d2).await.unwrap();
-    assert!(srv_old.accept().await.is_err());
+    let old_task = spawn_local(async move {
+      let conn = srv_old.accept().await.unwrap();
+      let mut s1 = conn.accept_bidi().await.unwrap();
+      let mut s2 = conn.accept_bidi().await.unwrap();
+      // Enter drain mid-connection; in-flight streams must still complete.
+      srv_old.begin_drain();
+      let d1 = s1.read_to_end().await.unwrap();
+      let d2 = s2.read_to_end().await.unwrap();
+      s1.send_and_finish(&d1).await.unwrap();
+      s2.send_and_finish(&d2).await.unwrap();
+      assert!(srv_old.accept().await.is_err());
+    });
+
+    let new_task = spawn_local(async move {
+      let conn = srv_new.accept().await.unwrap();
+      let mut s = conn.accept_bidi().await.unwrap();
+      let d = s.read_to_end().await.unwrap();
+      s.send_and_finish(&d).await.unwrap();
+    });
+
+    let cli_old = PlainEndpoint::bind(
+      current_net_core(),
+      loopback(),
+      PlainCfg::new(DcidRoute::new(0, 1)).with_mode(PlainMode::Crc32c),
+    )
+    .unwrap();
+    let conn_old = cli_old.connect(old_addr).await.unwrap();
+    let mut s1 = conn_old.open_bidi().unwrap();
+    let mut s2 = conn_old.open_bidi().unwrap();
+    s1.send_and_finish(b"stream-one").await.unwrap();
+    s2.send_and_finish(b"stream-two").await.unwrap();
+    assert_eq!(s1.read_to_end().await.unwrap(), b"stream-one");
+    assert_eq!(s2.read_to_end().await.unwrap(), b"stream-two");
+    assert!(conn_old.is_peer_draining());
+
+    // New connection goes cleanly to generation 1 endpoint.
+    let cli_new = PlainEndpoint::bind(
+      current_net_core(),
+      loopback(),
+      PlainCfg::new(DcidRoute::new(1, 1)).with_mode(PlainMode::None),
+    )
+    .unwrap();
+    let conn_new = cli_new.connect(new_addr).await.unwrap();
+    let mut sn = conn_new.open_bidi().unwrap();
+    sn.send_and_finish(b"gen-one").await.unwrap();
+    assert_eq!(sn.read_to_end().await.unwrap(), b"gen-one");
+
+    let _ = old_task.await;
+    let _ = new_task.await;
   });
-
-  let new_task = spawn_local(async move {
-    let conn = srv_new.accept().await.unwrap();
-    let mut s = conn.accept_bidi().await.unwrap();
-    let d = s.read_to_end().await.unwrap();
-    s.send_and_finish(&d).await.unwrap();
-  });
-
-  let cli_old = PlainEndpoint::bind(
-    current_net_core(),
-    loopback(),
-    PlainCfg::new(DcidRoute::new(0, 1)).with_mode(PlainMode::Crc32c),
-  )
-  .unwrap();
-  let conn_old = cli_old.connect(old_addr).await.unwrap();
-  let mut s1 = conn_old.open_bidi().unwrap();
-  let mut s2 = conn_old.open_bidi().unwrap();
-  s1.send_and_finish(b"stream-one").await.unwrap();
-  s2.send_and_finish(b"stream-two").await.unwrap();
-  assert_eq!(s1.read_to_end().await.unwrap(), b"stream-one");
-  assert_eq!(s2.read_to_end().await.unwrap(), b"stream-two");
-  assert!(conn_old.is_peer_draining());
-
-  // New connection goes cleanly to generation 1 endpoint.
-  let cli_new = PlainEndpoint::bind(
-    current_net_core(),
-    loopback(),
-    PlainCfg::new(DcidRoute::new(1, 1)).with_mode(PlainMode::None),
-  )
-  .unwrap();
-  let conn_new = cli_new.connect(new_addr).await.unwrap();
-  let mut sn = conn_new.open_bidi().unwrap();
-  sn.send_and_finish(b"gen-one").await.unwrap();
-  assert_eq!(sn.read_to_end().await.unwrap(), b"gen-one");
-
-  let _ = old_task.await;
-  let _ = new_task.await;
 }

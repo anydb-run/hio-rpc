@@ -69,13 +69,23 @@ features = ["std"]
 version = "0.2.0"
 path = "../../net/udp"
 
-[dev-dependencies.hio]
-workspace = true
-features = ["udp", "signal"]
-
 [dev-dependencies.hio_mock]
 path = "../../core/mock"
 version = "0.2.1"
+
+[dev-dependencies.hio_net]
+version = "0.2.0"
+path = "../../net/net"
+
+[target."cfg(target_os = \"linux\")".dev-dependencies.hio_linux]
+path = "../../driver/linux"
+version = "0.2.2"
+features = ["udp"]
+
+[target."cfg(target_os = \"macos\")".dev-dependencies.hio_mac]
+path = "../../driver/mac"
+version = "0.2.3"
+features = ["udp"]
 
 [dev-dependencies.hio_fixture]
 version = "0.1.0"

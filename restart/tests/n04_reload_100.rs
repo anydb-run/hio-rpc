@@ -2,7 +2,7 @@
 
 #![cfg(unix)]
 
-use core::time::Duration;
+use core::{future::Future, time::Duration};
 use std::{
   env, fs,
   io::{Error as IoError, ErrorKind},
@@ -13,8 +13,32 @@ use std::{
   time::{SystemTime, UNIX_EPOCH},
 };
 
-use hio::{Runtime, spawn_local, time::sleep};
+use hio_exec::{Executor, sleep, spawn_local};
+#[cfg(target_os = "linux")]
+use hio_linux::{LinuxDriver as PlatDriver, LinuxWake as PlatWake};
+#[cfg(target_os = "macos")]
+use hio_mac::{MacDriver as PlatDriver, MacWake as PlatWake};
 use hio_restart::{CoreDrainAck, ReloadCfg, RestartController, RestartError, SdNotify, SdState};
+use hio_trait::{DriverCfg, IoResult};
+
+struct Runtime {
+  driver: Rc<PlatDriver>,
+  _wake: PlatWake,
+}
+
+impl Runtime {
+  fn new() -> IoResult<Self> {
+    let (driver, wake) = PlatDriver::new(&DriverCfg::new())?;
+    Ok(Self {
+      driver,
+      _wake: wake,
+    })
+  }
+
+  fn block_on<F: Future>(&self, fut: F) -> F::Output {
+    Executor::new(Rc::clone(&self.driver)).block_on(fut)
+  }
+}
 
 fn temp_sock(tag: &str) -> PathBuf {
   let nanos = SystemTime::now()

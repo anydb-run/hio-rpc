@@ -7,7 +7,11 @@
 
 #![cfg(unix)]
 
-use core::{cell::Cell, time::Duration};
+use core::{
+  cell::{Cell, RefCell},
+  future::Future,
+  time::Duration,
+};
 use std::{
   env, fs,
   net::SocketAddr,
@@ -22,14 +26,12 @@ use std::{
 };
 
 use fs::Permissions;
-use hio::{
-  Runtime,
-  rt::{PlatDriver, current_net_core},
-  spawn_local,
-  uds::UnixStream,
-  yield_now,
-};
 use hio_buf::{LocalBufMut, WriteRentExt};
+use hio_exec::{Executor, spawn_local, yield_now};
+#[cfg(target_os = "linux")]
+use hio_linux::{LinuxDriver as PlatDriver, LinuxWake as PlatWake};
+#[cfg(target_os = "macos")]
+use hio_mac::{MacDriver as PlatDriver, MacWake as PlatWake};
 use hio_net::NetCore;
 use hio_quic_dcid::{CORE_SLOT_CNT, DcidRoute, GEN_CNT};
 #[cfg(feature = "test-support")]
@@ -44,7 +46,55 @@ use hio_restart::{
 use hio_signal::ShutdownFlag;
 use hio_srv::{Response, Router, Server, SrvCfg};
 use hio_tcp::{TcpListener, TcpStream};
-use hio_trait::AsyncReadRent;
+use hio_trait::{AsyncReadRent, DriverCfg, IoResult};
+use hio_uds::UnixStream;
+
+thread_local! {
+  static CURRENT_NET: RefCell<Option<NetCore<PlatDriver>>> = const { RefCell::new(None) };
+}
+
+struct NetGuard(Option<NetCore<PlatDriver>>);
+
+impl Drop for NetGuard {
+  fn drop(&mut self) {
+    let prev = self.0.take();
+    CURRENT_NET.with(|slot| {
+      *slot.borrow_mut() = prev;
+    });
+  }
+}
+
+struct Runtime {
+  driver: Rc<PlatDriver>,
+  _wake: PlatWake,
+}
+
+impl Runtime {
+  fn new() -> IoResult<Self> {
+    let (driver, wake) = PlatDriver::new(&DriverCfg::new())?;
+    Ok(Self {
+      driver,
+      _wake: wake,
+    })
+  }
+
+  fn block_on<F: Future>(&self, fut: F) -> F::Output {
+    let core = NetCore::new(Rc::clone(&self.driver));
+    let prev = CURRENT_NET.with(|slot| slot.borrow_mut().replace(core));
+    let _guard = NetGuard(prev);
+    Executor::new(Rc::clone(&self.driver)).block_on(fut)
+  }
+}
+
+fn current_net_core() -> NetCore<PlatDriver> {
+  CURRENT_NET.with(|slot| {
+    slot
+      .borrow()
+      .as_ref()
+      .expect("current_net_core called outside Runtime::block_on")
+      .clone()
+  })
+}
 
 /// Unique filesystem path for a test socket.
 fn temp_sock(tag: &str) -> PathBuf {

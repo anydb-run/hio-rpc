@@ -10,24 +10,73 @@
 )]
 use std::sync::Arc;
 use std::{
-  cell::Cell,
+  cell::{Cell, RefCell},
+  future::Future,
   net::SocketAddr,
   rc::Rc,
   time::{Duration, Instant},
 };
 
-use hio::{
-  Runtime,
-  rt::{PlatDriver, current_net_core},
-  spawn_local,
-};
-use hio_exec::{JoinHandle, join, sleep, timeout};
+use hio_exec::{Executor, JoinHandle, join, sleep, spawn_local, timeout};
+#[cfg(target_os = "linux")]
+use hio_linux::{LinuxDriver as PlatDriver, LinuxWake as PlatWake};
+#[cfg(target_os = "macos")]
+use hio_mac::{MacDriver as PlatDriver, MacWake as PlatWake};
+use hio_net::NetCore;
 use hio_quic::{
   ClientCfg, ConnStat, Endpoint, EndpointCfg, Error, QuicConn, ServerCfg, crypto::provider,
   frame::Frame,
 };
 use hio_signal::ShutdownFlag;
+use hio_trait::{DriverCfg, IoResult};
 use hio_udp::UdpSock;
+
+thread_local! {
+  static CURRENT_NET: RefCell<Option<NetCore<PlatDriver>>> = const { RefCell::new(None) };
+}
+
+struct NetGuard(Option<NetCore<PlatDriver>>);
+
+impl Drop for NetGuard {
+  fn drop(&mut self) {
+    let prev = self.0.take();
+    CURRENT_NET.with(|slot| {
+      *slot.borrow_mut() = prev;
+    });
+  }
+}
+
+struct Runtime {
+  driver: Rc<PlatDriver>,
+  _wake: PlatWake,
+}
+
+impl Runtime {
+  fn new() -> IoResult<Self> {
+    let (driver, wake) = PlatDriver::new(&DriverCfg::new())?;
+    Ok(Self {
+      driver,
+      _wake: wake,
+    })
+  }
+
+  fn block_on<F: Future>(&self, fut: F) -> F::Output {
+    let core = NetCore::new(Rc::clone(&self.driver));
+    let prev = CURRENT_NET.with(|slot| slot.borrow_mut().replace(core));
+    let _guard = NetGuard(prev);
+    Executor::new(Rc::clone(&self.driver)).block_on(fut)
+  }
+}
+
+fn current_net_core() -> NetCore<PlatDriver> {
+  CURRENT_NET.with(|slot| {
+    slot
+      .borrow()
+      .as_ref()
+      .expect("current_net_core called outside Runtime::block_on")
+      .clone()
+  })
+}
 use rustls::{
   CipherSuite, ClientConfig, RootCertStore, ServerConfig,
   pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer},

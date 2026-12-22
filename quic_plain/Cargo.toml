@@ -59,11 +59,17 @@ features = ["std"]
 version = "0.2.0"
 path = "../../net/udp"
 
-[dev-dependencies.hio]
-workspace = true
-features = ["udp", "macro"]
-
 [dev-dependencies.hio_restart]
 version = "0.2.2"
 path = "../restart"
 features = ["test-support"]
+
+[target."cfg(target_os = \"linux\")".dev-dependencies.hio_linux]
+path = "../../driver/linux"
+version = "0.2.2"
+features = ["udp"]
+
+[target."cfg(target_os = \"macos\")".dev-dependencies.hio_mac]
+path = "../../driver/mac"
+version = "0.2.3"
+features = ["udp"]

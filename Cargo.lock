@@ -77,15 +77,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "dns_wire"
-version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "557cff9baf1774b7ab7b77e6b4437b9e81ac1a8c243458d86c60ee7d8b473141"
-dependencies = [
- "thiserror",
-]
-
-[[package]]
 name = "equivalent"
 version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -175,37 +166,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "hio"
-version = "0.2.4"
-dependencies = [
- "hio_bare",
- "hio_buf",
- "hio_dns",
- "hio_exec",
- "hio_fs",
- "hio_linux",
- "hio_linux_sys",
- "hio_mac",
- "hio_macro",
- "hio_net",
- "hio_signal",
- "hio_slab",
- "hio_tcp",
- "hio_trait",
- "hio_udp",
- "hio_uds",
- "hio_win",
-]
-
-[[package]]
-name = "hio_bare"
-version = "0.2.1"
-dependencies = [
- "hio_slab",
- "hio_trait",
-]
-
-[[package]]
 name = "hio_buf"
 version = "0.2.4"
 dependencies = [
@@ -226,29 +186,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "hio_dns"
-version = "0.2.2"
-dependencies = [
- "dns_wire",
- "fastrand",
- "hio_buf",
- "hio_exec",
- "hio_net",
- "hio_sync",
- "hio_tcp",
- "hio_trait",
- "hio_udp",
- "ihash",
- "smallvec",
- "thiserror",
-]
-
-[[package]]
 name = "hio_epoll"
 version = "0.2.2"
 dependencies = [
  "hio_buf",
- "hio_fsblock",
  "hio_linux_sys",
  "hio_posix",
  "hio_queue",
@@ -270,27 +211,6 @@ dependencies = [
 [[package]]
 name = "hio_fixture"
 version = "0.1.0"
-
-[[package]]
-name = "hio_fs"
-version = "0.2.3"
-dependencies = [
- "hio_buf",
- "hio_slab",
- "hio_trait",
- "thiserror",
-]
-
-[[package]]
-name = "hio_fsblock"
-version = "0.2.2"
-dependencies = [
- "hio_posix",
- "hio_queue",
- "hio_slab",
- "hio_trait",
- "libc",
-]
 
 [[package]]
 name = "hio_http1"
@@ -339,7 +259,6 @@ name = "hio_mac"
 version = "0.2.3"
 dependencies = [
  "hio_buf",
- "hio_fsblock",
  "hio_posix",
  "hio_queue",
  "hio_reactor",
@@ -349,10 +268,6 @@ dependencies = [
  "libc",
  "parking_lot",
 ]
-
-[[package]]
-name = "hio_macro"
-version = "0.2.0"
 
 [[package]]
 name = "hio_mock"
@@ -399,11 +314,13 @@ name = "hio_quic"
 version = "0.2.3"
 dependencies = [
  "graviola-quic",
- "hio",
  "hio_buf",
  "hio_exec",
  "hio_fixture",
+ "hio_linux",
+ "hio_mac",
  "hio_mock",
+ "hio_net",
  "hio_quic_core",
  "hio_quic_dcid",
  "hio_signal",
@@ -435,9 +352,10 @@ version = "0.1.2"
 dependencies = [
  "crc32fast",
  "fastrand",
- "hio",
  "hio_buf",
  "hio_exec",
+ "hio_linux",
+ "hio_mac",
  "hio_net",
  "hio_quic_core",
  "hio_quic_dcid",
@@ -463,9 +381,10 @@ dependencies = [
 name = "hio_restart"
 version = "0.2.3"
 dependencies = [
- "hio",
  "hio_buf",
  "hio_exec",
+ "hio_linux",
+ "hio_mac",
  "hio_net",
  "hio_quic_dcid",
  "hio_signal",
@@ -482,11 +401,14 @@ dependencies = [
 name = "hio_rpc"
 version = "0.2.1"
 dependencies = [
- "hio",
  "hio_exec",
+ "hio_linux",
+ "hio_mac",
+ "hio_net",
  "hio_quic_core",
  "hio_quic_plain",
  "hio_trait",
+ "hio_udp",
  "icode",
  "ihash",
  "thiserror",
@@ -572,26 +494,12 @@ name = "hio_uring"
 version = "0.2.4"
 dependencies = [
  "hio_buf",
- "hio_fsblock",
  "hio_linux_sys",
  "hio_posix",
  "hio_queue",
  "hio_slab",
  "hio_trait",
  "libc",
-]
-
-[[package]]
-name = "hio_win"
-version = "0.2.2"
-dependencies = [
- "hio_buf",
- "hio_queue",
- "hio_slab",
- "hio_trait",
- "ihash",
- "parking_lot",
- "windows-sys 0.101.0",
 ]
 
 [[package]]

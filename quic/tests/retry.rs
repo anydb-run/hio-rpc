@@ -10,21 +10,69 @@
   reason = "rustls QUIC configuration is shared through Arc"
 )]
 use std::sync::Arc;
-use std::{net::SocketAddr, rc::Rc, time::Duration};
+use std::{cell::RefCell, future::Future, net::SocketAddr, rc::Rc, time::Duration};
 
-use hio::{
-  Runtime,
-  rt::{PlatDriver, current_net_core},
-  spawn_local,
-};
-use hio_exec::{sleep, timeout};
+use hio_exec::{Executor, sleep, spawn_local, timeout};
+#[cfg(target_os = "linux")]
+use hio_linux::{LinuxDriver as PlatDriver, LinuxWake as PlatWake};
+#[cfg(target_os = "macos")]
+use hio_mac::{MacDriver as PlatDriver, MacWake as PlatWake};
+use hio_net::NetCore;
 use hio_quic::{
   ClientCfg, Endpoint, EndpointCfg,
   crypto::provider,
   packet::{self, PacketKind},
 };
 use hio_signal::ShutdownFlag;
+use hio_trait::{DriverCfg, IoResult};
 use hio_udp::UdpSock;
+
+thread_local! {
+  static CURRENT_NET: RefCell<Option<NetCore<PlatDriver>>> = const { RefCell::new(None) };
+}
+
+struct NetGuard(Option<NetCore<PlatDriver>>);
+
+impl Drop for NetGuard {
+  fn drop(&mut self) {
+    let prev = self.0.take();
+    CURRENT_NET.with(|slot| {
+      *slot.borrow_mut() = prev;
+    });
+  }
+}
+
+struct Runtime {
+  driver: Rc<PlatDriver>,
+  _wake: PlatWake,
+}
+
+impl Runtime {
+  fn new() -> IoResult<Self> {
+    let (driver, wake) = PlatDriver::new(&DriverCfg::new())?;
+    Ok(Self {
+      driver,
+      _wake: wake,
+    })
+  }
+
+  fn block_on<F: Future>(&self, fut: F) -> F::Output {
+    let core = NetCore::new(Rc::clone(&self.driver));
+    let prev = CURRENT_NET.with(|slot| slot.borrow_mut().replace(core));
+    let _guard = NetGuard(prev);
+    Executor::new(Rc::clone(&self.driver)).block_on(fut)
+  }
+}
+
+fn current_net_core() -> NetCore<PlatDriver> {
+  CURRENT_NET.with(|slot| {
+    slot
+      .borrow()
+      .as_ref()
+      .expect("current_net_core called outside Runtime::block_on")
+      .clone()
+  })
+}
 use rustls::{ClientConfig, RootCertStore};
 
 /// Loopback address on an ephemeral port.
