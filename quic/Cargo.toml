@@ -31,7 +31,7 @@ workspace = true
 
 [dependencies]
 graviola-quic = "0.4.7"
-ihash = "0.3.0"
+ihash = { version = "0.3.1", path = "../../../alg/hash/ihash" }
 rustls-graviola-quic = "0.4.9"
 thiserror = "2.0.21"
 

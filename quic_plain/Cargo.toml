@@ -27,7 +27,7 @@ workspace = true
 [dependencies]
 crc32fast = "1.5"
 fastrand = "2.5"
-ihash = "0.3.0"
+ihash = { version = "0.3.1", path = "../../../alg/hash/ihash" }
 thiserror = "2.0.21"
 
 [dependencies.hio_buf]

@@ -30,7 +30,7 @@ test-support = []
 workspace = true
 
 [dependencies]
-sd_reload = "0.3.0"
+sd_reload = { version = "0.3.0", path = "../../../alg/dist/sd_reload" }
 thiserror = "2.0.21"
 
 [dependencies.hio_exec]

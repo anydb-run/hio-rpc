@@ -505,8 +505,6 @@ dependencies = [
 [[package]]
 name = "icode"
 version = "0.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c488697ffe372c7d142ac99915a3622139ba30d902472bca6305081c09c9a92d"
 dependencies = [
  "fearless_simd",
  "icode_derive",
@@ -517,8 +515,6 @@ dependencies = [
 [[package]]
 name = "icode_derive"
 version = "0.3.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c0622e04442e5e195fbd53febe18e36d6a9cce6569385f43897aa71b8bd3ef16"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -528,8 +524,6 @@ dependencies = [
 [[package]]
 name = "ihash"
 version = "0.3.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e48341aaeb85604d0b66114c69829eb83bbfc05cdc860fb22c757340665fc51d"
 dependencies = [
  "fearless_simd",
  "hashbrown",
@@ -715,8 +709,6 @@ checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
 [[package]]
 name = "sd_reload"
 version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6a8d636f3b6c15f5241f23a9413c1f3548fa44e05412f462851abacb16b15f4d"
 dependencies = [
  "libc",
  "log",
@@ -754,18 +746,18 @@ dependencies = [
 
 [[package]]
 name = "thiserror"
-version = "2.0.21"
+version = "2.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "09e52cb86a36cede5cb101bf8908837b3e4c6e5e59fe7fd85c23fb56200d189e"
+checksum = "9db61b622b9f55b89547fe01fd3aa62b9a706d134861ddb1756ee1ddab6749e2"
 dependencies = [
  "thiserror-impl",
 ]
 
 [[package]]
 name = "thiserror-impl"
-version = "2.0.21"
+version = "2.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fe5197923287db20a58125f0bc85c062f7f2c892de97b18c356f9efb14b28524"
+checksum = "647b465dac7ed29b9fc76840e98499e8923b0a8f4c559590c8a5aead4a78422b"
 dependencies = [
  "proc-macro2",
  "quote",
