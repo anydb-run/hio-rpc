@@ -409,7 +409,7 @@ dependencies = [
  "hio_net",
  "hio_quic_core",
  "hio_quic_plain",
- "hio_sync",
+ "hio_slab",
  "hio_trait",
  "hio_udp",
  "icode",

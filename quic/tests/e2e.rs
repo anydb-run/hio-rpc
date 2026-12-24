@@ -1878,3 +1878,86 @@ fn handshake_keys_are_discarded_after_confirmation() {
     rig.shutdown().await;
   });
 }
+
+#[test]
+fn rv2_02_canceled_wait_does_not_leak_waiters() {
+  let runtime = Runtime::new().expect("runtime");
+  runtime.block_on(async move {
+    let cfg = EndpointCfg::default().with_drain_ms(20);
+    let rig = Rig::new(cfg.clone(), cfg, 1, None);
+    let (server_conn, client_conn) = rig.connect().await;
+    for _ in 0..100 {
+      let mut batch = Vec::with_capacity(100);
+      for _ in 0..100 {
+        let conn = server_conn.clone();
+        batch.push(spawn_local(async move {
+          let _ = hio_exec::select(conn.accept_bidi(), sleep(Duration::from_millis(1))).await;
+        }));
+      }
+      for h in batch {
+        h.await.expect("select task");
+      }
+    }
+    // Opening a real stream after 10_000 canceled waits must succeed without
+    // stalled wakeups or linear dead-waker traversal.
+    let srv_echo = spawn_local(async move {
+      let stream = server_conn.accept_bidi().await.expect("accept bidi");
+      echo_stream(stream).await;
+    });
+    let stream = client_conn.open_bidi().await.expect("open bidi");
+    stream.send(b"after-cancel").await.expect("send");
+    stream.finish().expect("finish");
+    let mut buf = [0_u8; 32];
+    let mut got = Vec::new();
+    loop {
+      let n = stream.recv(&mut buf).await.expect("recv");
+      if n == 0 {
+        break;
+      }
+      got.extend_from_slice(&buf[..n]);
+    }
+    assert_eq!(got, b"after-cancel");
+    timeout(Duration::from_secs(2), srv_echo)
+      .await
+      .expect("echo task")
+      .expect("echo join");
+    rig.shutdown().await;
+  });
+}
+
+#[test]
+fn rv2_02_drain_deadline_completes_near_drain_ms() {
+  let runtime = Runtime::new().expect("runtime");
+  runtime.block_on(async move {
+    let cfg = EndpointCfg::default().with_drain_ms(5);
+    let rig = Rig::new(cfg.clone(), cfg, 1, None);
+    let (_server_conn, _client_conn) = rig.connect().await;
+    // Wait until handshake ack/timers settle and only long idle deadline remains.
+    sleep(Duration::from_millis(50)).await;
+    let started = Instant::now();
+    rig.shutdown().await;
+    assert!(
+      started.elapsed() < Duration::from_millis(200),
+      "short drain_ms must complete cleanly without long hangs (elapsed={:?})",
+      started.elapsed()
+    );
+  });
+}
+
+#[test]
+fn rv2_04_idle_endpoint_wakes_immediately_on_shutdown_wait() {
+  let runtime = Runtime::new().expect("runtime");
+  runtime.block_on(async move {
+    let cfg = EndpointCfg::default().with_drain_ms(1);
+    let rig = Rig::new(cfg.clone(), cfg, 1, None);
+    // Let the endpoints settle completely idle with zero active timers/traffic.
+    sleep(Duration::from_millis(5)).await;
+    let started = Instant::now();
+    rig.shutdown().await;
+    assert!(
+      started.elapsed() < Duration::from_millis(10),
+      "event-driven shutdown must wake immediately without SHUTDOWN_POLL delay (elapsed={:?})",
+      started.elapsed()
+    );
+  });
+}

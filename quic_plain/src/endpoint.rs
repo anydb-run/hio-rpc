@@ -2,11 +2,10 @@
 
 use std::{
   cell::{Cell, RefCell},
-  collections::VecDeque,
-  future::{Future, poll_fn},
+  cmp::Reverse,
+  collections::{BinaryHeap, VecDeque},
   net::SocketAddr,
   rc::Rc,
-  task::{Poll, Waker},
   time::{Duration, Instant},
 };
 
@@ -16,9 +15,7 @@ use hio_quic_core::{
   MAX_UDP,
   dcid::DCID_LEN,
   error::{Error, Result},
-  frame::{Dir, Frame},
   packet::{self, PacketKind, PacketMeta, SPACE_DATA, decode_pn},
-  recovery::PathTelemetry,
 };
 use hio_trait::UdpDriver;
 use hio_udp::{BATCH_CAP, UdpRecvBatch, UdpSock};
@@ -31,16 +28,19 @@ use crate::{
     recv_batch_class, split_gro_segments,
   },
   conn::{
-    CloseKind, ConnPhase, ConnState, DEFAULT_MAX_UDP, ShortPkt, StreamEntry, decode_hello,
-    fresh_client_dcid, fresh_routed_dcid,
+    CloseKind, ConnPhase, ConnState, DEFAULT_MAX_UDP, ShortPkt, decode_hello, fresh_client_dcid,
+    fresh_routed_dcid,
   },
+  conn_handle::PlainConn,
   protect::PlainProtect,
-  stream::PlainStream,
-  waiter::{WaiterSet, YieldOnce},
+  waiter::{WaitNotify, YieldOnce},
 };
 
 /// Maximum sleep wait between transmit loop polls when idle.
 const MAX_IDLE_WAIT: Duration = Duration::from_secs(60);
+
+/// Scheduled wake-up entry: `(deadline, timer_seq, dcid)`.
+type TimerEntry = (Instant, u64, [u8; DCID_LEN]);
 
 pub(crate) type ConnRef = Rc<RefCell<ConnState>>;
 type ConnMap = HashMap<[u8; DCID_LEN], ConnRef>;
@@ -57,36 +57,73 @@ pub(crate) struct EndpointInner<D: UdpDriver> {
   closed: Cell<bool>,
   detached_rx: RefCell<Option<JoinHandle<()>>>,
   conn_map: RefCell<ConnMap>,
-  rr_order: RefCell<VecDeque<[u8; DCID_LEN]>>,
+  ready_q: RefCell<VecDeque<[u8; DCID_LEN]>>,
+  timers: RefCell<BinaryHeap<Reverse<TimerEntry>>>,
   orig_client_map: RefCell<CidMap>,
   accept_q: RefCell<VecDeque<ConnRef>>,
-  accept_wakers: RefCell<WaiterSet>,
+  accept_notify: WaitNotify,
   tx_dirty: Cell<bool>,
-  tx_waker: RefCell<Option<Waker>>,
+  tx_notify: hio_sync::Notify,
 }
 
 impl<D: UdpDriver + 'static> EndpointInner<D> {
   #[inline]
   pub(crate) fn notify_tx(&self) {
     self.tx_dirty.set(true);
-    if let Some(w) = self.tx_waker.borrow_mut().take() {
-      w.wake();
+    self.tx_notify.notify_waiter_li();
+  }
+
+  /// Arms `dcid` only when its next deadline is earlier than the armed slot.
+  #[inline]
+  fn arm_timer_locked(&self, dcid: [u8; DCID_LEN], conn: &mut ConnState, now: Instant) {
+    let Some(deadline) = conn.next_deadline(now) else {
+      return;
+    };
+    if conn.timer_at.is_some_and(|armed| armed <= deadline) {
+      return;
+    }
+    conn.timer_seq = conn.timer_seq.wrapping_add(1);
+    conn.timer_at = Some(deadline);
+    self
+      .timers
+      .borrow_mut()
+      .push(Reverse((deadline, conn.timer_seq, dcid)));
+  }
+
+  /// Marks an already-borrowed connection as needing a transmit poll and timer check.
+  #[inline]
+  pub(crate) fn schedule_locked(&self, dcid: [u8; DCID_LEN], conn: &mut ConnState, now: Instant) {
+    if !conn.tx_queued {
+      conn.tx_queued = true;
+      self.ready_q.borrow_mut().push_back(dcid);
+    }
+    self.arm_timer_locked(dcid, conn, now);
+    self.notify_tx();
+  }
+
+  /// Schedules `conn_rc` for transmit and timer progression after a state change.
+  #[inline]
+  pub(crate) fn schedule_conn(&self, conn_rc: &ConnRef, now: Instant) {
+    let mut conn = conn_rc.borrow_mut();
+    let dcid = conn.local_dcid;
+    self.schedule_locked(dcid, &mut conn, now);
+  }
+
+  /// Schedules `dcid` for transmit and timer progression.
+  #[inline]
+  fn schedule(&self, dcid: [u8; DCID_LEN], now: Instant) {
+    if let Some(conn_rc) = self.conn_map.borrow().get(&dcid).cloned() {
+      self.schedule_conn(&conn_rc, now);
     }
   }
 
-  fn wait_tx_dirty(&self) -> impl Future<Output = ()> + '_ {
-    poll_fn(|cx| {
+  async fn wait_tx_dirty(&self) {
+    loop {
       if self.closed.get() || self.tx_dirty.replace(false) {
-        return Poll::Ready(());
+        return;
       }
-      let mut slot = self.tx_waker.borrow_mut();
-      match slot.as_mut() {
-        Some(existing) if existing.will_wake(cx.waker()) => {}
-        Some(existing) => existing.clone_from(cx.waker()),
-        None => *slot = Some(cx.waker().clone()),
-      }
-      Poll::Pending
-    })
+      self.tx_notify.notified().await;
+    }
   }
 
   fn on_datagram(self: &Rc<Self>, now: Instant, buf: &mut [u8], from: SocketAddr) {
@@ -145,7 +182,8 @@ impl<D: UdpDriver + 'static> EndpointInner<D> {
           conn.last_activity = now;
           conn.apply_peer_params(&peer_params);
           conn.recovery.confirm_handshake();
-          conn.ready_wakers.wake_all();
+          conn.ready_notify.wake_all();
+          self.schedule_locked(dcid, &mut conn, now);
         }
         return;
       }
@@ -160,7 +198,7 @@ impl<D: UdpDriver + 'static> EndpointInner<D> {
         conn.peer_addr = from;
         conn.initial_pending = true;
         conn.last_activity = now;
-        self.notify_tx();
+        self.schedule_locked(server_dcid, &mut conn, now);
       }
       return;
     }
@@ -173,16 +211,15 @@ impl<D: UdpDriver + 'static> EndpointInner<D> {
     state.orig_client_scid = Some(scid);
     state.apply_peer_params(&peer_params);
     state.initial_pending = true;
+    self.schedule_locked(local_dcid, &mut state, now);
     let conn = Rc::new(RefCell::new(state));
     self
       .conn_map
       .borrow_mut()
       .insert(local_dcid, Rc::clone(&conn));
-    self.rr_order.borrow_mut().push_back(local_dcid);
     self.orig_client_map.borrow_mut().insert(scid, local_dcid);
     self.accept_q.borrow_mut().push_back(conn);
-    self.accept_wakers.borrow_mut().wake_all();
-    self.notify_tx();
+    self.accept_notify.wake_all();
   }
 
   fn handle_short(
@@ -215,7 +252,8 @@ impl<D: UdpDriver + 'static> EndpointInner<D> {
     let Ok(payload) = packet::decrypt(&self.protect, &mut buf[..meta.end], hlen, pn) else {
       return;
     };
-    conn_rc.borrow_mut().on_short_packet(ShortPkt {
+    let mut conn = conn_rc.borrow_mut();
+    conn.on_short_packet(ShortPkt {
       now,
       first,
       pn,
@@ -223,7 +261,7 @@ impl<D: UdpDriver + 'static> EndpointInner<D> {
       from,
       endpoint_draining: self.draining.get(),
     });
-    self.notify_tx();
+    self.schedule_locked(dcid, &mut conn, now);
   }
 
   fn drive_timers_and_tx(
@@ -232,34 +270,81 @@ impl<D: UdpDriver + 'static> EndpointInner<D> {
     pool: &mut PacketPool,
     out: &mut VecDeque<(SocketAddr, Vec<u8>)>,
   ) -> (bool, Option<Instant>) {
-    let conn_cnt = self.rr_order.borrow().len();
     let mark_drain = self.draining.get();
     let mut more = false;
-    let mut earliest: Option<Instant> = None;
+    let mut visits = 0_u64;
     let mut reaped = Vec::new();
 
-    // Rotate one turn per connection in round-robin order for fairness.
-    for _ in 0..conn_cnt {
-      let Some(dcid) = self.rr_order.borrow_mut().pop_front() else {
+    // Advance only due timers whose sequence matches the connection's armed entry.
+    loop {
+      let item = {
+        let mut timers = self.timers.borrow_mut();
+        match timers.peek().copied() {
+          Some(Reverse((deadline, seq, dcid))) if deadline <= now => {
+            timers.pop();
+            Some((seq, dcid))
+          }
+          _ => None,
+        }
+      };
+      let Some((seq, dcid)) = item else {
         break;
       };
       let Some(conn_rc) = self.conn_map.borrow().get(&dcid).cloned() else {
         continue;
       };
       let mut conn = conn_rc.borrow_mut();
+      if conn.timer_seq != seq {
+        continue;
+      }
+      conn.timer_at = None;
       conn.on_timeout(now);
+      visits = visits.saturating_add(1);
       if conn.phase == ConnPhase::Closed {
         reaped.push((dcid, conn.orig_client_scid));
         continue;
       }
+      if !conn.tx_queued {
+        conn.tx_queued = true;
+        self.ready_q.borrow_mut().push_back(dcid);
+      }
+    }
+
+    // Drain only connections queued with pending transmit/timer work.
+    let mut ready_cnt = self.ready_q.borrow().len();
+    while ready_cnt > 0 {
+      ready_cnt -= 1;
+      let Some(dcid) = self.ready_q.borrow_mut().pop_front() else {
+        break;
+      };
+      let Some(conn_rc) = self.conn_map.borrow().get(&dcid).cloned() else {
+        continue;
+      };
+      let mut conn = conn_rc.borrow_mut();
+      if !conn.tx_queued {
+        continue;
+      }
+      conn.tx_queued = false;
+      if conn.phase == ConnPhase::Closed {
+        reaped.push((dcid, conn.orig_client_scid));
+        continue;
+      }
+      visits = visits.saturating_add(1);
       if conn.poll_transmit(now, &self.protect, mark_drain, pool, out) {
         more = true;
+        conn.tx_queued = true;
+        self.ready_q.borrow_mut().push_back(dcid);
       }
-      if let Some(d) = conn.next_deadline(now) {
-        earliest = Some(earliest.map_or(d, |cur| cur.min(d)));
+      if conn.phase == ConnPhase::Closed {
+        reaped.push((dcid, conn.orig_client_scid));
+      } else {
+        self.arm_timer_locked(dcid, &mut conn, now);
       }
-      drop(conn);
-      self.rr_order.borrow_mut().push_back(dcid);
+    }
+
+    if visits > 0 {
+      let mut stats = self.stats.borrow_mut();
+      stats.tx_conn_polls = stats.tx_conn_polls.saturating_add(visits);
     }
 
     if !reaped.is_empty() {
@@ -274,6 +359,22 @@ impl<D: UdpDriver + 'static> EndpointInner<D> {
         }
       }
     }
+
+    let earliest = loop {
+      let mut timers = self.timers.borrow_mut();
+      let Some(&Reverse((deadline, seq, dcid))) = timers.peek() else {
+        break None;
+      };
+      let valid = self
+        .conn_map
+        .borrow()
+        .get(&dcid)
+        .is_some_and(|c| c.borrow().timer_seq == seq);
+      if valid {
+        break Some(deadline);
+      }
+      timers.pop();
+    };
     (more, earliest)
   }
 
@@ -285,23 +386,11 @@ impl<D: UdpDriver + 'static> EndpointInner<D> {
         .close_with_kind(CloseKind::Closed, now, false);
     }
     self.conn_map.borrow_mut().clear();
-    self.rr_order.borrow_mut().clear();
+    self.ready_q.borrow_mut().clear();
+    self.timers.borrow_mut().clear();
     self.orig_client_map.borrow_mut().clear();
     self.accept_q.borrow_mut().clear();
-    self.accept_wakers.borrow_mut().wake_all();
-  }
-}
-
-struct AcceptGuard<'a, D: UdpDriver> {
-  inner: &'a EndpointInner<D>,
-  token: Option<u64>,
-}
-
-impl<D: UdpDriver> Drop for AcceptGuard<'_, D> {
-  fn drop(&mut self) {
-    if let Some(id) = self.token.take() {
-      self.inner.accept_wakers.borrow_mut().remove(id);
-    }
+    self.accept_notify.wake_all();
   }
 }
 
@@ -309,15 +398,11 @@ struct ConnectGuard<'a, D: UdpDriver> {
   inner: &'a EndpointInner<D>,
   conn: &'a ConnRef,
   local_dcid: [u8; DCID_LEN],
-  token: Option<u64>,
   completed: bool,
 }
 
 impl<D: UdpDriver + 'static> Drop for ConnectGuard<'_, D> {
   fn drop(&mut self) {
-    if let Some(id) = self.token.take() {
-      self.conn.borrow_mut().ready_wakers.remove(id);
-    }
     if !self.completed {
       let mut conn = self.conn.borrow_mut();
       if conn.phase == ConnPhase::Handshaking {
@@ -326,19 +411,6 @@ impl<D: UdpDriver + 'static> Drop for ConnectGuard<'_, D> {
         self.inner.conn_map.borrow_mut().remove(&self.local_dcid);
         self.inner.notify_tx();
       }
-    }
-  }
-}
-
-struct AcceptBidiGuard<'a> {
-  conn: &'a ConnRef,
-  token: Option<u64>,
-}
-
-impl Drop for AcceptBidiGuard<'_> {
-  fn drop(&mut self) {
-    if let Some(id) = self.token.take() {
-      self.conn.borrow_mut().accept_wakers.remove(id);
     }
   }
 }
@@ -354,12 +426,10 @@ impl<D: UdpDriver> Drop for PlainEndpoint<D> {
   fn drop(&mut self) {
     self.inner.draining.set(true);
     self.inner.accept_q.borrow_mut().clear();
-    self.inner.accept_wakers.borrow_mut().wake_all();
+    self.inner.accept_notify.wake_all();
     if self.inner.conn_map.borrow().is_empty() {
       self.inner.closed.set(true);
-      if let Some(w) = self.inner.tx_waker.borrow_mut().take() {
-        w.wake();
-      }
+      self.inner.notify_tx();
       if let Some(rx) = self.rx_task.take() {
         rx.abort();
       }
@@ -374,9 +444,7 @@ impl<D: UdpDriver> Drop for PlainEndpoint<D> {
     if let Some(rx) = self.rx_task.take() {
       *self.inner.detached_rx.borrow_mut() = Some(rx);
     }
-    if let Some(w) = self.inner.tx_waker.borrow_mut().take() {
-      w.wake();
-    }
+    self.inner.notify_tx();
     // Dropping `tx_task` detaches it; it aborts `detached_rx` once drained.
     drop(self.tx_task.take());
   }
@@ -402,12 +470,13 @@ impl<D: UdpDriver + 'static> PlainEndpoint<D> {
       closed: Cell::new(false),
       detached_rx: RefCell::new(None),
       conn_map: RefCell::new(HashMap::new()),
-      rr_order: RefCell::new(VecDeque::new()),
+      ready_q: RefCell::new(VecDeque::new()),
+      timers: RefCell::new(BinaryHeap::new()),
       orig_client_map: RefCell::new(HashMap::new()),
       accept_q: RefCell::new(VecDeque::new()),
-      accept_wakers: RefCell::new(WaiterSet::default()),
+      accept_notify: WaitNotify::default(),
       tx_dirty: Cell::new(false),
-      tx_waker: RefCell::new(None),
+      tx_notify: hio_sync::Notify::new(),
     });
 
     let rx_inner = Rc::clone(&inner);
@@ -537,8 +606,14 @@ impl<D: UdpDriver + 'static> PlainEndpoint<D> {
 
   /// Marks this endpoint draining: rejects new connections/streams while existing streams finish.
   pub fn begin_drain(&self) {
-    self.inner.draining.set(true);
-    self.inner.accept_wakers.borrow_mut().wake_all();
+    if !self.inner.draining.replace(true) {
+      let now = Instant::now();
+      let dcid_li: Vec<[u8; DCID_LEN]> = self.inner.conn_map.borrow().keys().copied().collect();
+      for dcid in dcid_li {
+        self.inner.schedule(dcid, now);
+      }
+    }
+    self.inner.accept_notify.wake_all();
     self.inner.notify_tx();
   }
 
@@ -565,38 +640,26 @@ impl<D: UdpDriver + 'static> PlainEndpoint<D> {
 
   /// Number of waiters currently parked in [`Self::accept`].
   pub fn pending_accept_waiter_cnt(&self) -> usize {
-    self.inner.accept_wakers.borrow().len()
+    self.inner.accept_notify.len()
   }
 
   /// Accepts the next incoming client connection, or returns `Err(Error::Draining)`.
   pub async fn accept(&self) -> Result<PlainConn<D>> {
-    let mut guard = AcceptGuard {
-      inner: &self.inner,
-      token: None,
-    };
-    let conn_rc = poll_fn(|cx| {
+    loop {
       if let Some(c) = self.inner.accept_q.borrow_mut().pop_front() {
-        return Poll::Ready(Ok(c));
+        return Ok(PlainConn {
+          inner: Rc::clone(&self.inner),
+          conn: c,
+        });
       }
       if self.inner.draining.get() {
-        return Poll::Ready(Err(Error::Draining));
+        return Err(Error::Draining);
       }
       if self.inner.closed.get() {
-        return Poll::Ready(Err(Error::Closed));
+        return Err(Error::Closed);
       }
-      self
-        .inner
-        .accept_wakers
-        .borrow_mut()
-        .register(&mut guard.token, cx.waker());
-      Poll::Pending
-    })
-    .await?;
-    drop(guard);
-    Ok(PlainConn {
-      inner: Rc::clone(&self.inner),
-      conn: conn_rc,
-    })
+      self.inner.accept_notify.wait().await;
+    }
   }
 
   /// Connects to a remote plaintext QUIC server endpoint with handshake recovery and timeout.
@@ -604,193 +667,47 @@ impl<D: UdpDriver + 'static> PlainEndpoint<D> {
     let local_dcid = fresh_client_dcid();
     let placeholder_peer = fresh_client_dcid();
     let now = Instant::now();
-    let conn_rc = Rc::new(RefCell::new(ConnState::new(
+    let mut state = ConnState::new(
       server_addr,
       local_dcid,
       placeholder_peer,
       false,
       self.inner.cfg,
       now,
-    )));
+    );
+    let notify = Rc::clone(&state.ready_notify);
+    self.inner.schedule_locked(local_dcid, &mut state, now);
+    let conn_rc = Rc::new(RefCell::new(state));
     self
       .inner
       .conn_map
       .borrow_mut()
       .insert(local_dcid, Rc::clone(&conn_rc));
-    self.inner.rr_order.borrow_mut().push_back(local_dcid);
-    self.inner.notify_tx();
 
     let mut guard = ConnectGuard {
       inner: &self.inner,
       conn: &conn_rc,
       local_dcid,
-      token: None,
       completed: false,
     };
-    let res = poll_fn(|cx| {
-      let mut conn = conn_rc.borrow_mut();
-      if conn.phase == ConnPhase::Established {
-        return Poll::Ready(Ok(()));
+    loop {
+      {
+        let conn = conn_rc.borrow();
+        if conn.phase == ConnPhase::Established {
+          guard.completed = true;
+          break;
+        }
+        if conn.is_closing_or_closed() {
+          return Err(conn.close_err_or_closed());
+        }
       }
-      if conn.is_closing_or_closed() {
-        return Poll::Ready(Err(conn.close_err_or_closed()));
-      }
-      conn.ready_wakers.register(&mut guard.token, cx.waker());
-      Poll::Pending
-    })
-    .await;
-    guard.completed = res.is_ok();
+      notify.wait().await;
+    }
     drop(guard);
-    res?;
 
     Ok(PlainConn {
       inner: Rc::clone(&self.inner),
       conn: conn_rc,
     })
-  }
-}
-
-/// Active plaintext QUIC connection handle.
-pub struct PlainConn<D: UdpDriver> {
-  inner: Rc<EndpointInner<D>>,
-  conn: Rc<RefCell<ConnState>>,
-}
-
-impl<D: UdpDriver> Clone for PlainConn<D> {
-  fn clone(&self) -> Self {
-    Self {
-      inner: Rc::clone(&self.inner),
-      conn: Rc::clone(&self.conn),
-    }
-  }
-}
-
-impl<D: UdpDriver + 'static> PlainConn<D> {
-  /// Returns the remote socket address.
-  pub fn peer_addr(&self) -> SocketAddr {
-    self.conn.borrow().peer_addr
-  }
-
-  /// Returns `true` when the remote server has signaled hot-restart draining.
-  pub fn is_peer_draining(&self) -> bool {
-    self.conn.borrow().peer_draining
-  }
-
-  /// Returns `true` when the connection is closing or closed.
-  #[must_use]
-  pub fn is_closing_or_closed(&self) -> bool {
-    self.conn.borrow().is_closing_or_closed()
-  }
-
-  /// Returns a zero-overhead read-only congestion and RTT telemetry snapshot.
-  #[must_use]
-  pub fn telemetry(&self) -> PathTelemetry {
-    self.conn.borrow().recovery.telemetry()
-  }
-
-  /// Returns this side's local destination connection ID.
-  pub fn local_dcid(&self) -> [u8; DCID_LEN] {
-    self.conn.borrow().local_dcid
-  }
-
-  /// Returns the peer's destination connection ID.
-  pub fn peer_dcid(&self) -> [u8; DCID_LEN] {
-    self.conn.borrow().peer_dcid
-  }
-
-  /// Returns the number of live streams tracked on this connection.
-  pub fn active_stream_cnt(&self) -> usize {
-    self.conn.borrow().active_stream_cnt()
-  }
-
-  /// Returns the number of currently parked connection and stream waiters.
-  pub fn pending_waiter_cnt(&self) -> usize {
-    self.conn.borrow().pending_waiter_cnt()
-  }
-
-  /// Opens a new bidirectional stream.
-  pub fn open_bidi(&self) -> Result<PlainStream<D>> {
-    let mut conn = self.conn.borrow_mut();
-    if conn.is_closing_or_closed() {
-      return Err(conn.close_err_or_closed());
-    }
-    if !conn.is_server && conn.peer_draining {
-      return Err(Error::Draining);
-    }
-    if conn.next_bidi_id / 4 >= conn.peer_max_streams_bidi {
-      let limit = conn.peer_max_streams_bidi;
-      if conn.streams_blocked_at != Some(limit) {
-        conn.streams_blocked_at = Some(limit);
-        conn.ctrl_li.push_back(Frame::StreamsBlocked {
-          dir: Dir::Bidi,
-          limit,
-        });
-        drop(conn);
-        self.inner.notify_tx();
-      }
-      return Err(Error::StreamLimit);
-    }
-    let id = conn.next_bidi_id;
-    conn.next_bidi_id += 4;
-    let send_max = conn.peer_stream_max;
-    let recv_win = conn.cfg.stream_window;
-    conn
-      .stream_map
-      .insert(id, StreamEntry::new(send_max, recv_win));
-    Ok(PlainStream::new(
-      Rc::clone(&self.inner),
-      Rc::clone(&self.conn),
-      id,
-    ))
-  }
-
-  /// Accepts the next peer-initiated bidirectional stream.
-  pub async fn accept_bidi(&self) -> Result<PlainStream<D>> {
-    let mut guard = AcceptBidiGuard {
-      conn: &self.conn,
-      token: None,
-    };
-    let id = poll_fn(|cx| {
-      let mut conn = self.conn.borrow_mut();
-      if let Some(id) = conn.accept_q.pop_front() {
-        return Poll::Ready(Ok(id));
-      }
-      if conn.is_closing_or_closed() {
-        return Poll::Ready(Err(conn.close_err_or_closed()));
-      }
-      conn.accept_wakers.register(&mut guard.token, cx.waker());
-      Poll::Pending
-    })
-    .await?;
-    drop(guard);
-    Ok(PlainStream::new(
-      Rc::clone(&self.inner),
-      Rc::clone(&self.conn),
-      id,
-    ))
-  }
-
-  /// Closes the connection, queues `CONNECTION_CLOSE`, and drains briefly for delivery.
-  pub async fn close(&self) {
-    let now = Instant::now();
-    {
-      let mut conn = self.conn.borrow_mut();
-      if conn.is_closing_or_closed() {
-        return;
-      }
-      conn.close_with_kind(CloseKind::Closed, now, true);
-    }
-    self.inner.notify_tx();
-    let deadline = now + Duration::from_millis(5);
-    loop {
-      let done = {
-        let conn = self.conn.borrow();
-        conn.close_sent || conn.phase == ConnPhase::Closed
-      };
-      if done || Instant::now() >= deadline {
-        break;
-      }
-      YieldOnce(true).await;
-    }
   }
 }

@@ -154,6 +154,9 @@ impl<D: UdpDriver + 'static> RpcHandler<D> for E02Handler {
               return send_err(&mut stream, SVC, M_WRITE_IDEM, 500, "in-flight aborted").await;
             }
           },
+          IdemBegin::Full => {
+            return send_err(&mut stream, SVC, M_WRITE_IDEM, 429, "idem table full").await;
+          }
         };
         write_frame(
           &mut stream,

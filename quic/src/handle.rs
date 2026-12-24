@@ -14,7 +14,7 @@ use hio_quic_core::recovery::PathTelemetry;
 
 use crate::{
   conn::{Conn, ConnStat},
-  endpoint::{Inner, Notify, Wait},
+  endpoint::{ConnNotify, Inner},
   error::{Error, Result},
 };
 #[cfg(any(test, feature = "test-support"))]
@@ -28,47 +28,39 @@ pub struct QuicConn {
   /// Connection identity inside the endpoint.
   id: u64,
   /// Wakes tasks waiting on this connection only.
-  notify: Rc<RefCell<Notify>>,
+  notify: ConnNotify,
 }
 
 impl QuicConn {
   /// Wraps an endpoint state, connection id and its notification state.
-  pub(crate) fn new(inner: Rc<RefCell<Inner>>, id: u64, notify: Rc<RefCell<Notify>>) -> Self {
+  pub(crate) fn new(inner: Rc<RefCell<Inner>>, id: u64, notify: ConnNotify) -> Self {
     Self { inner, id, notify }
-  }
-
-  /// Notification state of this connection.
-  fn notify(&self) -> Rc<RefCell<Notify>> {
-    Rc::clone(&self.notify)
   }
 
   /// Current notification generation of this connection, for wake-up tests.
   #[cfg(any(test, feature = "test-support"))]
   #[doc(hidden)]
   pub fn notify_generation(&self) -> u64 {
-    self.notify.borrow().generation()
+    self.notify.generation()
   }
 
   /// Parks until the endpoint changes state.
   pub(crate) async fn wait(&self) {
-    Wait::new(self.notify()).await;
+    self.notify.wait().await;
   }
 
   /// Parks until the endpoint changes state, from outside a handle.
   pub(crate) async fn wait_notify(inner: &Rc<RefCell<Inner>>) {
-    let notify = {
-      let state = inner.borrow();
-      Rc::clone(&state.notify)
-    };
-    Wait::new(notify).await;
+    let notify = Rc::clone(&inner.borrow().notify);
+    notify.wait().await;
   }
 
   /// Wakes this connection's waiters and the endpoint loop.
   fn wake(&self) {
-    self.notify.borrow_mut().bump();
+    self.notify.bump();
     let mut inner = self.inner.borrow_mut();
     inner.schedule(self.id, Instant::now());
-    inner.notify.borrow_mut().bump();
+    inner.notify.bump();
   }
 
   /// Runs `f` on the connection, or reports that it is gone.

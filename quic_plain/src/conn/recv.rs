@@ -387,7 +387,7 @@ impl ConnState {
         StreamEntry::new(self.peer_stream_max, self.cfg.stream_window),
       );
       self.accept_q.push_back(id);
-      self.accept_wakers.wake_all();
+      self.accept_notify.wake_all();
     }
 
     let Some(end) = offset.checked_add(data.len() as u64) else {

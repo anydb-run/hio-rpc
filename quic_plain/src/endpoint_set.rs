@@ -3,11 +3,9 @@
 use std::{
   cell::{Cell, RefCell},
   collections::VecDeque,
-  future::poll_fn,
   io::{Error as StdIoError, ErrorKind},
   net::SocketAddr,
   rc::Rc,
-  task::Poll,
 };
 
 use hio_exec::{JoinHandle, spawn_local};
@@ -16,29 +14,17 @@ use hio_quic_core::error::{Error, Result};
 use hio_trait::UdpDriver;
 
 use crate::{
-  endpoint::{PlainCfg, PlainConn, PlainEndpoint},
-  waiter::WaiterSet,
+  conn_handle::PlainConn,
+  endpoint::{PlainCfg, PlainEndpoint},
+  waiter::WaitNotify,
 };
 
 struct SetInner<D: UdpDriver> {
   accept_q: RefCell<VecDeque<PlainConn<D>>>,
-  accept_wakers: RefCell<WaiterSet>,
+  accept_notify: WaitNotify,
   draining: Cell<bool>,
   closed: Cell<bool>,
   active_tasks: Cell<usize>,
-}
-
-struct SetAcceptGuard<'a, D: UdpDriver> {
-  inner: &'a SetInner<D>,
-  token: Option<u64>,
-}
-
-impl<D: UdpDriver> Drop for SetAcceptGuard<'_, D> {
-  fn drop(&mut self) {
-    if let Some(id) = self.token.take() {
-      self.inner.accept_wakers.borrow_mut().remove(id);
-    }
-  }
 }
 
 /// Multi-homed plaintext QUIC listener binding one socket per explicit local address.
@@ -55,7 +41,7 @@ impl<D: UdpDriver> Drop for PlainEndpointSet<D> {
   fn drop(&mut self) {
     self.inner.draining.set(true);
     self.inner.closed.set(true);
-    self.inner.accept_wakers.borrow_mut().wake_all();
+    self.inner.accept_notify.wake_all();
     for task in self.tasks.drain(..) {
       task.abort();
     }
@@ -80,7 +66,7 @@ impl<D: UdpDriver + 'static> PlainEndpointSet<D> {
     }
     let inner = Rc::new(SetInner {
       accept_q: RefCell::new(VecDeque::new()),
-      accept_wakers: RefCell::new(WaiterSet::default()),
+      accept_notify: WaitNotify::default(),
       draining: Cell::new(false),
       closed: Cell::new(false),
       active_tasks: Cell::new(endpoints.len()),
@@ -94,14 +80,14 @@ impl<D: UdpDriver + 'static> PlainEndpointSet<D> {
           match ep_ref.accept().await {
             Ok(conn) => {
               st.accept_q.borrow_mut().push_back(conn);
-              st.accept_wakers.borrow_mut().wake_all();
+              st.accept_notify.wake_all();
             }
             Err(_) => break,
           }
         }
         let rem = st.active_tasks.get().saturating_sub(1);
         st.active_tasks.set(rem);
-        st.accept_wakers.borrow_mut().wake_all();
+        st.accept_notify.wake_all();
       });
       tasks.push(task);
     }
@@ -139,7 +125,7 @@ impl<D: UdpDriver + 'static> PlainEndpointSet<D> {
     for ep in &self.endpoints {
       ep.begin_drain();
     }
-    self.inner.accept_wakers.borrow_mut().wake_all();
+    self.inner.accept_notify.wake_all();
   }
 
   /// Returns `true` after [`Self::begin_drain`] has been called.
@@ -150,29 +136,17 @@ impl<D: UdpDriver + 'static> PlainEndpointSet<D> {
 
   /// Accepts the next incoming connection from any socket in the set.
   pub async fn accept(&self) -> Result<PlainConn<D>> {
-    let mut guard = SetAcceptGuard {
-      inner: &self.inner,
-      token: None,
-    };
-    let conn = poll_fn(|cx| {
+    loop {
       if let Some(c) = self.inner.accept_q.borrow_mut().pop_front() {
-        return Poll::Ready(Ok(c));
+        return Ok(c);
       }
       if self.inner.draining.get() {
-        return Poll::Ready(Err(Error::Draining));
+        return Err(Error::Draining);
       }
       if self.inner.closed.get() || self.inner.active_tasks.get() == 0 {
-        return Poll::Ready(Err(Error::Closed));
+        return Err(Error::Closed);
       }
-      self
-        .inner
-        .accept_wakers
-        .borrow_mut()
-        .register(&mut guard.token, cx.waker());
-      Poll::Pending
-    })
-    .await?;
-    drop(guard);
-    Ok(conn)
+      self.inner.accept_notify.wait().await;
+    }
   }
 }

@@ -7,6 +7,7 @@ use std::{
   collections::{BTreeSet, VecDeque},
   io::{Error as StdIoError, ErrorKind},
   net::SocketAddr,
+  rc::Rc,
   time::{Duration, Instant},
 };
 
@@ -24,7 +25,7 @@ pub(crate) use recv::ShortPkt;
 
 use crate::{
   protect::PlainMode,
-  waiter::{SingleWaiter, WaiterSet},
+  waiter::{SingleWaiter, WaitNotify},
 };
 
 /// Default UDP payload ceiling for plaintext QUIC packets.
@@ -358,8 +359,11 @@ pub(crate) struct ConnState {
   pub(crate) reclaimed_server: ReclaimedStreams,
   pub(crate) send_ready: VecDeque<u64>,
   pub(crate) accept_q: VecDeque<u64>,
-  pub(crate) accept_wakers: WaiterSet,
-  pub(crate) ready_wakers: WaiterSet,
+  pub(crate) accept_notify: Rc<WaitNotify>,
+  pub(crate) ready_notify: Rc<WaitNotify>,
+  pub(crate) tx_queued: bool,
+  pub(crate) timer_seq: u64,
+  pub(crate) timer_at: Option<Instant>,
 }
 
 impl ConnState {
@@ -426,8 +430,11 @@ impl ConnState {
       reclaimed_server: ReclaimedStreams::default(),
       send_ready: VecDeque::new(),
       accept_q: VecDeque::new(),
-      accept_wakers: WaiterSet::default(),
-      ready_wakers: WaiterSet::default(),
+      accept_notify: Rc::new(WaitNotify::default()),
+      ready_notify: Rc::new(WaitNotify::default()),
+      tx_queued: false,
+      timer_seq: 0,
+      timer_at: None,
     }
   }
 
@@ -463,8 +470,8 @@ impl ConnState {
 
   /// Wakes every connection-level and stream-level waiter.
   pub(crate) fn wake_all_waiters(&mut self) {
-    self.ready_wakers.wake_all();
-    self.accept_wakers.wake_all();
+    self.ready_notify.wake_all();
+    self.accept_notify.wake_all();
     for st in self.stream_map.values_mut() {
       st.wake_all();
     }
@@ -627,7 +634,7 @@ impl ConnState {
 
   /// Number of currently armed connection-level and stream-level waiters.
   pub(crate) fn pending_waiter_cnt(&self) -> usize {
-    let mut cnt = self.ready_wakers.len() + self.accept_wakers.len();
+    let mut cnt = self.ready_notify.len() + self.accept_notify.len();
     for st in self.stream_map.values() {
       if st.recv_waker.is_armed() {
         cnt += 1;

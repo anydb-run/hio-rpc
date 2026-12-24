@@ -2,14 +2,15 @@
 
 use std::{
   cell::RefCell,
-  collections::VecDeque,
   future::Future,
+  mem,
   pin::Pin,
   rc::Rc,
   task::{Context, Poll, Waker},
   time::{Duration, Instant},
 };
 
+use hio_slab::Slab;
 use ihash::{HashMap, HashMapExt};
 
 /// Default maximum tracked idempotency entries per server slot.
@@ -25,6 +26,9 @@ pub const IDEM_IN_FLIGHT: u8 = 1;
 pub const IDEM_DONE_OK: u8 = 2;
 /// Wire lifecycle state: committed with deterministic error.
 pub const IDEM_DONE_ERR: u8 = 3;
+
+/// Sentinel index for empty links in the intrusive `Done` FIFO list.
+const NONE_IDX: u32 = u32::MAX;
 
 /// Wire-ready idempotency query status mapped from [`IdemTable::query`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,67 +65,102 @@ pub enum IdemState {
 }
 
 enum EntryState {
-  InFlight { waiters: Vec<Option<Waker>> },
+  InFlight { waiters: Slab<Waker> },
   Done(IdemOutcome),
 }
 
 struct Entry {
+  key: u64,
   state: EntryState,
   expires_at: Instant,
+  done_prev: u32,
+  done_next: u32,
 }
 
 struct IdemInner {
   max_entries: usize,
   ttl: Duration,
-  entries: HashMap<u64, Entry>,
-  order: VecDeque<(u64, Instant)>,
+  entries: HashMap<u64, u32>,
+  slab: Slab<Entry>,
+  done_head: u32,
+  done_tail: u32,
 }
 
 impl IdemInner {
-  fn evict_expired(&mut self, now: Instant) {
-    while let Some(&(key, exp)) = self.order.front() {
-      if exp > now {
-        break;
-      }
-      self.order.pop_front();
-      if let Some(entry) = self.entries.get(&key)
-        && entry.expires_at == exp
-        && matches!(entry.state, EntryState::Done(_))
-      {
-        self.entries.remove(&key);
-      }
+  /// Appends a committed entry at the tail of the `Done` expiration FIFO.
+  #[inline]
+  fn push_done_tail(&mut self, idx: u32) {
+    let tail = self.done_tail;
+    if let Some(entry) = self.slab.get_mut(idx) {
+      entry.done_prev = tail;
+      entry.done_next = NONE_IDX;
     }
+    if tail == NONE_IDX {
+      self.done_head = idx;
+    } else if let Some(prev) = self.slab.get_mut(tail) {
+      prev.done_next = idx;
+    }
+    self.done_tail = idx;
   }
 
-  fn evict_one_done(&mut self) {
-    let mut skipped = VecDeque::new();
-    while let Some((key, exp)) = self.order.pop_front() {
-      let remove = self
-        .entries
-        .get(&key)
-        .is_some_and(|e| e.expires_at == exp && matches!(e.state, EntryState::Done(_)));
-      if remove {
-        self.entries.remove(&key);
-        break;
-      }
-      skipped.push_back((key, exp));
-    }
-    while let Some(item) = skipped.pop_back() {
-      self.order.push_front(item);
-    }
-  }
-
-  fn notify_waiters(&mut self, key: u64) {
-    let pending: Vec<Waker> = match self.entries.get_mut(&key) {
-      Some(Entry {
-        state: EntryState::InFlight { waiters },
-        ..
-      }) => waiters.drain(..).flatten().collect(),
-      _ => Vec::new(),
+  /// Removes `idx` from the `Done` expiration FIFO in O(1).
+  #[inline]
+  fn unlink_done(&mut self, idx: u32) {
+    let Some(entry) = self.slab.get_mut(idx) else {
+      return;
     };
-    for waker in pending {
-      waker.wake();
+    let prev = entry.done_prev;
+    let next = entry.done_next;
+    entry.done_prev = NONE_IDX;
+    entry.done_next = NONE_IDX;
+    if prev == NONE_IDX {
+      self.done_head = next;
+    } else if let Some(p) = self.slab.get_mut(prev) {
+      p.done_next = next;
     }
+    if next == NONE_IDX {
+      self.done_tail = prev;
+    } else if let Some(n) = self.slab.get_mut(next) {
+      n.done_prev = prev;
+    }
+  }
+
+  /// Pops expired `Done` entries from the FIFO head in O(k_expired).
+  fn evict_expired(&mut self, now: Instant) {
+    while self.done_head != NONE_IDX {
+      let idx = self.done_head;
+      let Some(entry) = self.slab.get(idx) else {
+        self.done_head = NONE_IDX;
+        self.done_tail = NONE_IDX;
+        break;
+      };
+      if entry.expires_at > now {
+        break;
+      }
+      let key = entry.key;
+      self.unlink_done(idx);
+      self.entries.remove(&key);
+      self.slab.remove(idx);
+    }
+  }
+
+  /// Evicts the oldest committed `Done` entry in strict O(1), returning whether
+  /// a slot was reclaimed.
+  fn evict_one_done(&mut self) -> bool {
+    let idx = self.done_head;
+    if idx == NONE_IDX {
+      return false;
+    }
+    let Some(entry) = self.slab.get(idx) else {
+      self.done_head = NONE_IDX;
+      self.done_tail = NONE_IDX;
+      return false;
+    };
+    let key = entry.key;
+    self.unlink_done(idx);
+    self.entries.remove(&key);
+    self.slab.remove(idx);
+    true
   }
 }
 
@@ -133,6 +172,8 @@ pub enum IdemBegin {
   Cached(IdemOutcome),
   /// Another attempt is currently executing; await its outcome.
   InFlight(IdemWait),
+  /// Table reached `max_entries` with no expired or committed entries to evict.
+  Full,
 }
 
 /// RAII guard for an executing idempotent request.
@@ -153,24 +194,22 @@ impl IdemGuard {
     let waiters: Vec<Waker> = {
       let mut inner = self.inner.borrow_mut();
       let exp = now + inner.ttl;
-      let drained = match inner.entries.get_mut(&self.key) {
-        Some(entry) => {
+      let Some(&idx) = inner.entries.get(&self.key) else {
+        return;
+      };
+      let drained = match inner.slab.get_mut(idx) {
+        Some(entry) if matches!(entry.state, EntryState::InFlight { .. }) => {
           entry.expires_at = exp;
-          match &mut entry.state {
-            EntryState::InFlight { waiters } => waiters.drain(..).flatten().collect(),
-            EntryState::Done(_) => Vec::new(),
+          let prev = mem::replace(&mut entry.state, EntryState::Done(outcome));
+          if let EntryState::InFlight { mut waiters } = prev {
+            waiters.drain_vec()
+          } else {
+            Vec::new()
           }
         }
-        None => Vec::new(),
+        _ => return,
       };
-      inner.entries.insert(
-        self.key,
-        Entry {
-          state: EntryState::Done(outcome),
-          expires_at: exp,
-        },
-      );
-      inner.order.push_back((self.key, exp));
+      inner.push_done_tail(idx);
       drained
     };
     for waker in waiters {
@@ -186,15 +225,23 @@ impl Drop for IdemGuard {
     }
     let waiters: Vec<Waker> = {
       let mut inner = self.inner.borrow_mut();
-      let drained = match inner.entries.get_mut(&self.key) {
-        Some(Entry {
-          state: EntryState::InFlight { waiters },
-          ..
-        }) => waiters.drain(..).flatten().collect(),
-        _ => Vec::new(),
+      let Some(idx) = inner.entries.remove(&self.key) else {
+        return;
       };
-      inner.entries.remove(&self.key);
-      drained
+      match inner.slab.remove(idx) {
+        Some(Entry {
+          state: EntryState::InFlight { mut waiters },
+          ..
+        }) => waiters.drain_vec(),
+        Some(entry) => {
+          // Restore committed entries if somehow already finalized.
+          let key = entry.key;
+          let restored = inner.slab.insert(entry);
+          inner.entries.insert(key, restored);
+          Vec::new()
+        }
+        None => Vec::new(),
+      }
     };
     for waker in waiters {
       waker.wake();
@@ -206,7 +253,7 @@ impl Drop for IdemGuard {
 pub struct IdemWait {
   inner: Rc<RefCell<IdemInner>>,
   key: u64,
-  slot: Option<usize>,
+  slot: Option<u32>,
 }
 
 impl Future for IdemWait {
@@ -215,43 +262,48 @@ impl Future for IdemWait {
   fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
     let this = self.get_mut();
     let mut inner = this.inner.borrow_mut();
-    match inner.entries.get_mut(&this.key) {
-      Some(Entry {
-        state: EntryState::Done(outcome),
-        ..
-      }) => Poll::Ready(Some(outcome.clone())),
-      Some(Entry {
-        state: EntryState::InFlight { waiters },
-        ..
-      }) => {
-        if let Some(idx) = this.slot
-          && let Some(entry) = waiters.get_mut(idx)
+    let Some(&idx) = inner.entries.get(&this.key) else {
+      this.slot = None;
+      return Poll::Ready(None);
+    };
+    let Some(entry) = inner.slab.get_mut(idx) else {
+      this.slot = None;
+      return Poll::Ready(None);
+    };
+    match &mut entry.state {
+      EntryState::Done(outcome) => {
+        this.slot = None;
+        Poll::Ready(Some(outcome.clone()))
+      }
+      EntryState::InFlight { waiters } => {
+        if let Some(slot_idx) = this.slot
+          && let Some(waker) = waiters.get_mut(slot_idx)
         {
-          if !entry.as_ref().is_some_and(|w| w.will_wake(cx.waker())) {
-            *entry = Some(cx.waker().clone());
+          if !waker.will_wake(cx.waker()) {
+            *waker = cx.waker().clone();
           }
         } else {
-          let idx = waiters.len();
-          waiters.push(Some(cx.waker().clone()));
-          this.slot = Some(idx);
+          let slot_idx = waiters.insert(cx.waker().clone());
+          this.slot = Some(slot_idx);
         }
         Poll::Pending
       }
-      None => Poll::Ready(None),
     }
   }
 }
 
 impl Drop for IdemWait {
   fn drop(&mut self) {
-    if let Some(idx) = self.slot.take()
-      && let Some(Entry {
-        state: EntryState::InFlight { waiters },
-        ..
-      }) = self.inner.borrow_mut().entries.get_mut(&self.key)
-      && let Some(entry) = waiters.get_mut(idx)
-    {
-      *entry = None;
+    if let Some(slot_idx) = self.slot.take() {
+      let mut inner = self.inner.borrow_mut();
+      if let Some(&idx) = inner.entries.get(&self.key)
+        && let Some(Entry {
+          state: EntryState::InFlight { waiters },
+          ..
+        }) = inner.slab.get_mut(idx)
+      {
+        let _ = waiters.remove(slot_idx);
+      }
     }
   }
 }
@@ -270,7 +322,9 @@ impl IdemTable {
         max_entries: max_entries.max(1),
         ttl,
         entries: HashMap::new(),
-        order: VecDeque::new(),
+        slab: Slab::new(),
+        done_head: NONE_IDX,
+        done_tail: NONE_IDX,
       })),
     }
   }
@@ -280,7 +334,9 @@ impl IdemTable {
     let now = Instant::now();
     let mut inner = self.inner.borrow_mut();
     inner.evict_expired(now);
-    if let Some(entry) = inner.entries.get(&key) {
+    if let Some(&idx) = inner.entries.get(&key)
+      && let Some(entry) = inner.slab.get(idx)
+    {
       return match &entry.state {
         EntryState::Done(outcome) => IdemBegin::Cached(outcome.clone()),
         EntryState::InFlight { .. } => IdemBegin::InFlight(IdemWait {
@@ -290,20 +346,20 @@ impl IdemTable {
         }),
       };
     }
-    if inner.entries.len() >= inner.max_entries {
-      inner.evict_one_done();
+    if inner.entries.len() >= inner.max_entries && !inner.evict_one_done() {
+      return IdemBegin::Full;
     }
-    inner.notify_waiters(key);
     let exp = now + inner.ttl;
-    inner.entries.insert(
+    let idx = inner.slab.insert(Entry {
       key,
-      Entry {
-        state: EntryState::InFlight {
-          waiters: Vec::new(),
-        },
-        expires_at: exp,
+      state: EntryState::InFlight {
+        waiters: Slab::new(),
       },
-    );
+      expires_at: exp,
+      done_prev: NONE_IDX,
+      done_next: NONE_IDX,
+    });
+    inner.entries.insert(key, idx);
     IdemBegin::Execute(IdemGuard {
       inner: Rc::clone(&self.inner),
       key,
@@ -316,7 +372,8 @@ impl IdemTable {
     let now = Instant::now();
     let mut inner = self.inner.borrow_mut();
     inner.evict_expired(now);
-    inner.entries.get(&key).map(|entry| match &entry.state {
+    let idx = inner.entries.get(&key).copied()?;
+    inner.slab.get(idx).map(|entry| match &entry.state {
       EntryState::InFlight { .. } => IdemState::InFlight,
       EntryState::Done(outcome) => IdemState::Done(outcome.clone()),
     })

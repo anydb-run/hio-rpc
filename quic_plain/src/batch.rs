@@ -67,6 +67,8 @@ pub struct EndpointStats {
   pub send_timeouts: u64,
   /// Number of `recv_batch` waits cancelled by poll timeout.
   pub recv_timeouts: u64,
+  /// Cumulative per-connection timer/transmit visits by the transmit loop.
+  pub tx_conn_polls: u64,
 }
 
 impl EndpointStats {

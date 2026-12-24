@@ -1,54 +1,49 @@
-//! Cancel-safe waiter registries for single-core `!Send` futures.
+//! Cancel-safe single-core `!Send` synchronization waiters backed by `hio_sync::Notify`.
 
 use std::{
+  cell::Cell,
   future::Future,
   pin::Pin,
   task::{Context, Poll, Waker},
 };
 
-use ihash::HashMap;
+struct ActiveWaitGuard<'a>(&'a Cell<usize>);
 
-/// Multi-waiter registry supporting O(1) in-place updates and cancellation.
-#[derive(Default)]
-pub(crate) struct WaiterSet {
-  next_id: u64,
-  slots: HashMap<u64, Waker>,
+impl Drop for ActiveWaitGuard<'_> {
+  #[inline]
+  fn drop(&mut self) {
+    self.0.set(self.0.get() - 1);
+  }
 }
 
-impl WaiterSet {
-  /// Inserts a new waker or updates the existing entry for `slot` in place.
-  pub(crate) fn register(&mut self, slot: &mut Option<u64>, waker: &Waker) {
-    if let Some(id) = *slot
-      && let Some(existing) = self.slots.get_mut(&id)
-    {
-      if !existing.will_wake(waker) {
-        existing.clone_from(waker);
-      }
-      return;
-    }
-    let id = self.next_id;
-    self.next_id = self.next_id.wrapping_add(1);
-    self.slots.insert(id, waker.clone());
-    *slot = Some(id);
+/// Multi-waiter broadcast primitive backed by [`hio_sync::Notify`] (zero heap
+/// allocation, O(1) intrusive drop unlink) with an active-waiter count.
+#[derive(Default)]
+pub(crate) struct WaitNotify {
+  notify: hio_sync::Notify,
+  active: Cell<usize>,
+}
+
+impl WaitNotify {
+  /// Suspends until the next [`Self::wake_all`] broadcast, unlinking in O(1)
+  /// without heap allocation when canceled.
+  #[inline]
+  pub(crate) async fn wait(&self) {
+    self.active.set(self.active.get() + 1);
+    let _guard = ActiveWaitGuard(&self.active);
+    self.notify.notified().await;
   }
 
-  /// Removes the waiter identified by `id` if still present.
-  pub(crate) fn remove(&mut self, id: u64) {
-    self.slots.remove(&id);
-  }
-
-  /// Drains and wakes every registered waiter.
-  pub(crate) fn wake_all(&mut self) {
-    let drained: Vec<Waker> = self.slots.drain().map(|(_, w)| w).collect();
-    for w in drained {
-      w.wake();
-    }
+  /// Wakes every waiter queued at the time of the call.
+  #[inline]
+  pub(crate) fn wake_all(&self) {
+    self.notify.notify_waiter_li();
   }
 
   /// Number of currently parked waiters.
   #[inline]
   pub(crate) fn len(&self) -> usize {
-    self.slots.len()
+    self.active.get()
   }
 }
 

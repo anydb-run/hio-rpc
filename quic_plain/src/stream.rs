@@ -1,6 +1,6 @@
 //! Bidirectional stream handle and cancel-safe read/write guards over [`EndpointInner`].
 
-use std::{future::poll_fn, rc::Rc, task::Poll};
+use std::{future::poll_fn, rc::Rc, task::Poll, time::Instant};
 
 use hio_quic_core::{
   error::{Error, Result},
@@ -58,7 +58,7 @@ impl<D: UdpDriver> PlainStream<D> {
 impl<D: UdpDriver> Drop for PlainStream<D> {
   fn drop(&mut self) {
     self.conn.borrow_mut().on_stream_handle_drop(self.id);
-    self.inner.notify_tx();
+    self.inner.schedule_conn(&self.conn, Instant::now());
   }
 }
 
@@ -113,7 +113,7 @@ impl<D: UdpDriver + 'static> PlainStream<D> {
       .await?;
       drop(guard);
       written += n;
-      self.inner.notify_tx();
+      self.inner.schedule_conn(&self.conn, Instant::now());
     }
     Ok(())
   }
@@ -137,7 +137,7 @@ impl<D: UdpDriver + 'static> PlainStream<D> {
     st.send.finish();
     conn.queue_send(self.id);
     drop(conn);
-    self.inner.notify_tx();
+    self.inner.schedule_conn(&self.conn, Instant::now());
     Ok(())
   }
 
@@ -217,7 +217,7 @@ impl<D: UdpDriver + 'static> PlainStream<D> {
     .await;
     drop(guard);
     if need_tx {
-      self.inner.notify_tx();
+      self.inner.schedule_conn(&self.conn, Instant::now());
     }
     res
   }

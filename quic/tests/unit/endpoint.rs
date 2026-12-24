@@ -3,9 +3,16 @@
   reason = "rustls QUIC constructors take a shared Arc<ClientConfig>"
 )]
 use std::sync::Arc;
-use std::{net::SocketAddr, time::Instant};
+use std::{
+  cell::RefCell,
+  collections::VecDeque,
+  net::SocketAddr,
+  rc::Rc,
+  time::{Duration, Instant},
+};
 
-use hio_trait::IoError;
+use hio_trait::{ErrorKind, IoError};
+use hio_udp::UdpError;
 use rustls::{ClientConfig, RootCertStore};
 #[cfg(not(miri))]
 use rustls::{
@@ -13,10 +20,22 @@ use rustls::{
   pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer},
 };
 
-use super::*;
+use super::{
+  flush::{POOL_CAP, drop_pending, is_message_too_long, is_transient_send_err, recycle_buf},
+  inner::{CLOSED_NOTE_MAX, Inner},
+  wake::{ConnEntry, ConnWake, DcidKey},
+};
 #[cfg(not(miri))]
 use crate::varint;
-use crate::{config::ClientCfg, crypto::provider};
+use crate::{
+  config::{ClientCfg, EndpointCfg, ServerCfg},
+  conn::{Conn, State},
+  crypto::{VERSION_1, provider},
+  dcid::DCID_LEN,
+  error::{Error, code},
+  packet,
+  transport::MIN_MAX_UDP,
+};
 
 #[test]
 fn oversized_datagram_is_a_permanent_send_error() {
@@ -75,7 +94,7 @@ fn permanent_send_error_drains_only_the_failing_peer() {
   state.conn.insert(1, established_entry());
   state.conn.insert(2, healthy);
   let notify = Rc::clone(&state.conn.get(&1).expect("bad peer").notify);
-  let generation = notify.borrow().generation();
+  let generation = notify.generation();
   let now = Instant::now();
 
   state.drain_peer(bad, "network unreachable", now);
@@ -87,7 +106,7 @@ fn permanent_send_error_drains_only_the_failing_peer() {
     Some(code::INTERNAL_ERROR)
   );
   assert_ne!(
-    notify.borrow().generation(),
+    notify.generation(),
     generation,
     "a waiter on the drained connection must wake"
   );
@@ -361,4 +380,57 @@ fn initial_past_the_connection_cap_is_dropped() {
   state.on_datagram(now, &last, from);
   assert_eq!(state.conn.len(), 2);
   assert_eq!(state.next_id, 3);
+}
+
+#[test]
+fn wait_hint_includes_short_drain_deadline_without_active_timers() {
+  let cfg = EndpointCfg::default().with_drain_ms(5);
+  let inner = Inner::new(cfg, None, None).expect("endpoint state");
+  let mut state = inner.borrow_mut();
+  let mut entry = established_entry();
+  entry.conn.state = State::Established;
+  state.conn.insert(1, entry);
+
+  let now = Instant::now();
+  assert!(
+    state.wait_hint(now, false).is_none(),
+    "idle established state without pending timers must not arm a polling timer"
+  );
+  state.start_drain(now);
+
+  let hint = state.wait_hint(now, false);
+  assert_eq!(
+    hint,
+    Some(Duration::from_millis(5)),
+    "wait_hint must honor drain_deadline directly"
+  );
+
+  let mut out = Vec::new();
+  state.poll(now + Duration::from_millis(5), &mut out);
+  let conn = &state.conn.get(&1).expect("connection").conn;
+  assert!(
+    !conn.is_open(),
+    "connection must be closed as soon as the 5ms drain deadline elapses"
+  );
+}
+
+#[test]
+fn wake_wait_cancel_10000_times_completes_quickly() {
+  use std::{
+    future::Future,
+    pin::pin,
+    task::{Context, Poll, Waker},
+  };
+
+  let wake = ConnWake::default();
+  let waker = Waker::noop();
+  let mut cx = Context::from_waker(waker);
+  for _ in 0..10_000 {
+    let mut fut = pin!(wake.wait());
+    assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Pending));
+  }
+  let mut live = pin!(wake.wait());
+  assert!(matches!(live.as_mut().poll(&mut cx), Poll::Pending));
+  wake.bump();
+  assert!(matches!(live.as_mut().poll(&mut cx), Poll::Ready(())));
 }

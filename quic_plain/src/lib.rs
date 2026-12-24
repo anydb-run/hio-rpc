@@ -8,6 +8,7 @@
 
 mod batch;
 mod conn;
+mod conn_handle;
 mod endpoint;
 mod endpoint_set;
 mod protect;
@@ -15,7 +16,8 @@ mod stream;
 mod waiter;
 
 pub use batch::{EndpointCaps, EndpointStats, split_gro_segments};
-pub use endpoint::{PlainCfg, PlainConn, PlainEndpoint};
+pub use conn_handle::PlainConn;
+pub use endpoint::{PlainCfg, PlainEndpoint};
 pub use endpoint_set::PlainEndpointSet;
 pub use hio_quic_core::{
   dcid::{DCID_LEN, DCID_TAG, Dcid, DcidRoute},
