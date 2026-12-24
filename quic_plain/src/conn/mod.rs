@@ -11,13 +11,13 @@ use std::{
 };
 
 use hio_quic_core::{
-  dcid::{DCID_LEN, DcidRoute},
+  dcid::{DCID_LEN, DCID_TAG, Dcid, DcidRoute, SUFFIX_LEN},
   error::Error,
-  frame::Frame,
+  frame::{Dir, Frame},
   packet::{SPACE_CNT, SPACE_DATA},
   recovery::Recovery,
   stream::{RecvSide, SendSide},
-  transport::TransportParam,
+  transport::{MAX_STREAM_CNT, TransportParam},
 };
 use ihash::{HashMap, HashMapExt};
 pub(crate) use recv::ShortPkt;
@@ -265,6 +265,12 @@ impl ReclaimedStreams {
     let seq = id / 4;
     seq < self.watermark || self.above.contains(&seq)
   }
+
+  /// Total number of reclaimed streams of this initiator parity.
+  #[inline]
+  pub(crate) fn count(&self) -> u64 {
+    self.watermark.saturating_add(self.above.len() as u64)
+  }
 }
 
 /// Bidirectional stream state pairing `hio_quic_core` halves with single-owner waiters.
@@ -334,7 +340,9 @@ pub(crate) struct ConnState {
   pub(crate) conn_recv_read: u64,
   pub(crate) peer_stream_max: u64,
   pub(crate) peer_max_streams_bidi: u64,
+  pub(crate) local_max_streams_bidi: u64,
   pub(crate) conn_blocked_at: Option<u64>,
+  pub(crate) streams_blocked_at: Option<u64>,
   pub(crate) next_bidi_id: u64,
   pub(crate) stream_map: HashMap<u64, StreamEntry>,
   pub(crate) reclaimed_client: ReclaimedStreams,
@@ -399,7 +407,9 @@ impl ConnState {
       conn_recv_read: 0,
       peer_stream_max: defaults.initial_max_stream_data_bidi_remote,
       peer_max_streams_bidi: defaults.initial_max_streams_bidi,
+      local_max_streams_bidi: cfg.max_streams_bidi.clamp(1, MAX_STREAM_CNT),
       conn_blocked_at: None,
+      streams_blocked_at: None,
       // RFC 9000: client-initiated bidi streams = 0, 4, 8...; server = 1, 5, 9...
       next_bidi_id: if is_server { 1 } else { 0 },
       stream_map: HashMap::new(),
@@ -517,10 +527,40 @@ impl ConnState {
       return;
     }
     self.stream_map.remove(&id);
+    let peer_initiated = if self.is_server {
+      (id & 0x1) == 0
+    } else {
+      (id & 0x1) == 1
+    };
     if (id & 0x1) == 0 {
       self.reclaimed_client.insert(id);
     } else {
       self.reclaimed_server.insert(id);
+    }
+    if peer_initiated {
+      self.maybe_grant_streams_bidi();
+    }
+  }
+
+  /// Grants additional peer-initiated bidirectional stream credits as reclaimed streams advance.
+  pub(crate) fn maybe_grant_streams_bidi(&mut self) {
+    if self.is_closing_or_closed() {
+      return;
+    }
+    let reclaimed = if self.is_server {
+      self.reclaimed_client.count()
+    } else {
+      self.reclaimed_server.count()
+    };
+    let window = self.cfg.max_streams_bidi.max(1);
+    let target = reclaimed.saturating_add(window).min(MAX_STREAM_CNT);
+    let threshold = (window / 2).max(1);
+    if target.saturating_sub(self.local_max_streams_bidi) >= threshold {
+      self.local_max_streams_bidi = target;
+      self.ctrl_li.push_back(Frame::MaxStreams {
+        dir: Dir::Bidi,
+        max: target,
+      });
     }
   }
 
@@ -641,4 +681,21 @@ pub(crate) fn decode_hello(plain: &[u8]) -> Option<TransportParam> {
     }
     _ => None,
   }
+}
+
+/// Generates a fresh server DCID embedding `route`.
+pub(crate) fn fresh_routed_dcid(route: DcidRoute) -> [u8; DCID_LEN] {
+  let mut suffix = [0_u8; SUFFIX_LEN];
+  fastrand::fill(&mut suffix);
+  Dcid::from_suffix(route, suffix).encode()
+}
+
+/// Generates a fresh client DCID guaranteed not to collide with routed DCID tag.
+pub(crate) fn fresh_client_dcid() -> [u8; DCID_LEN] {
+  let mut out = [0_u8; DCID_LEN];
+  fastrand::fill(&mut out);
+  if out[0] == DCID_TAG {
+    out[0] ^= 0x80;
+  }
+  out
 }

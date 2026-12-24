@@ -51,7 +51,7 @@ use hio_quic_core::{
   protect::{PacketOpen, PacketSeal},
 };
 use hio_quic_dcid::{CORE_SLOT_CNT, DcidRoute};
-use hio_quic_plain::{PlainCfg, PlainEndpoint, PlainMode, PlainProtect};
+use hio_quic_plain::{Error, PlainCfg, PlainEndpoint, PlainMode, PlainProtect};
 use hio_restart::{BpfProg, SimCtx};
 
 fn loopback() -> SocketAddr {
@@ -208,5 +208,67 @@ fn multistream_roundtrip_and_graceful_drain() {
 
     let _ = old_task.await;
     let _ = new_task.await;
+  });
+}
+
+#[test]
+fn max_streams_bidi_sliding_replenishment_and_health_check() {
+  run(async {
+    let srv = PlainEndpoint::bind(
+      current_net_core(),
+      loopback(),
+      PlainCfg::new(DcidRoute::new(0, 0))
+        .with_mode(PlainMode::Crc32c)
+        .with_max_streams_bidi(4),
+    )
+    .unwrap();
+    let srv_addr = srv.local_addr().unwrap();
+
+    let srv_task = spawn_local(async move {
+      let conn = srv.accept().await.unwrap();
+      assert!(!conn.is_closing_or_closed());
+      // Keep stream 0 open across 30 subsequent streams to test out-of-order reclaim.
+      let mut held = conn.accept_bidi().await.unwrap();
+      assert_eq!(held.recv_exact(4).await.unwrap(), b"hold");
+
+      for seq in 0..30_u32 {
+        let mut st = conn.accept_bidi().await.unwrap();
+        let data = st.read_to_end().await.unwrap();
+        assert_eq!(data, seq.to_le_bytes());
+        st.send_and_finish(&data).await.unwrap();
+      }
+      held.send_and_finish(b"done").await.unwrap();
+      assert!(matches!(conn.accept_bidi().await, Err(Error::Closed)));
+      assert!(conn.is_closing_or_closed());
+    });
+
+    let cli = PlainEndpoint::bind(
+      current_net_core(),
+      loopback(),
+      PlainCfg::new(DcidRoute::new(0, 1))
+        .with_mode(PlainMode::Crc32c)
+        .with_max_streams_bidi(4),
+    )
+    .unwrap();
+    let conn = cli.connect(srv_addr).await.unwrap();
+    assert!(!conn.is_closing_or_closed());
+
+    let mut held = conn.open_bidi().unwrap();
+    held.send(b"hold").await.unwrap();
+
+    for seq in 0..30_u32 {
+      let mut st = conn.open_bidi().unwrap();
+      st.send_and_finish(&seq.to_le_bytes()).await.unwrap();
+      let got = st.read_to_end().await.unwrap();
+      assert_eq!(got, seq.to_le_bytes());
+    }
+
+    held.finish().await.unwrap();
+    assert_eq!(held.read_to_end().await.unwrap(), b"done");
+    drop(held);
+
+    conn.close().await;
+    assert!(conn.is_closing_or_closed());
+    srv_task.await.unwrap();
   });
 }

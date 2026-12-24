@@ -1,6 +1,6 @@
 //! Per-core `!Send` RPC client with monotonic budgets, cancellation, and idempotent retry.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use hio_exec::{Either, select, sleep, timeout};
 use hio_quic_plain::{PlainConn, PlainStream};
@@ -122,6 +122,12 @@ impl<D: UdpDriver + 'static> RpcClient<D> {
     self.conn.is_peer_draining()
   }
 
+  /// Returns `true` when the underlying connection is closing or closed.
+  #[must_use]
+  pub fn is_closed(&self) -> bool {
+    self.conn.is_closing_or_closed()
+  }
+
   /// Executes a unary RPC call encoded with `icode`, with optional explicit timeout.
   pub async fn unary<Req: icode::Encode, Resp: for<'a> icode::Decode<'a>>(
     &self,
@@ -178,27 +184,41 @@ impl<D: UdpDriver + 'static> RpcClient<D> {
       }
     };
 
-    let raced = match opts.cancel {
-      Some(token) => match select(call_fut, token.cancelled()).await {
+    let rem_dur = match opts.budget {
+      Some(b) => match b.remaining() {
+        Some(rem) => Some(rem),
+        None => return Err(RpcErr::Timeout),
+      },
+      None => None,
+    };
+
+    let raced = match (rem_dur, opts.cancel) {
+      (Some(rem), Some(token)) => match timeout(rem, select(call_fut, token.cancelled())).await {
+        Ok(Either::Left(res)) => res,
+        Ok(Either::Right(())) => Err(RpcErr::Canceled),
+        Err(_) => Err(RpcErr::Timeout),
+      },
+      (Some(rem), None) => match timeout(rem, call_fut).await {
+        Ok(res) => res,
+        Err(_) => Err(RpcErr::Timeout),
+      },
+      (None, Some(token)) => match select(call_fut, token.cancelled()).await {
         Either::Left(res) => res,
         Either::Right(()) => Err(RpcErr::Canceled),
       },
-      None => call_fut.await,
+      (None, None) => call_fut.await,
     };
-    let result = match (opts.budget, raced) {
-      (Some(_), Err(RpcErr::Canceled)) => Err(RpcErr::Canceled),
-      (_, res) => res,
-    };
+    drop(stream);
     let final_res = match opts.budget {
-      Some(b) if !matches!(result, Err(RpcErr::Canceled)) => {
+      Some(b) if !matches!(raced, Err(RpcErr::Canceled)) => {
         // Re-check monotonic expiry when transport returned an unexpected late result.
-        if b.is_expired() && matches!(result, Err(RpcErr::Closed | RpcErr::Timeout)) {
+        if b.is_expired() && matches!(raced, Err(RpcErr::Closed | RpcErr::Timeout)) {
           Err(RpcErr::Timeout)
         } else {
-          result
+          raced
         }
       }
-      _ => result,
+      _ => raced,
     };
     if matches!(final_res, Err(RpcErr::Timeout | RpcErr::Canceled)) {
       let _ = timeout(
@@ -234,36 +254,21 @@ impl<D: UdpDriver + 'static> RpcClient<D> {
       }
       let attempt_opts = match (opts.budget, policy.per_attempt) {
         (Some(b), Some(per)) => {
-          let Some(rem) = b.remaining() else {
+          if b.is_expired() {
             return Err(RpcErr::Timeout);
-          };
+          }
+          let cap_deadline = b.deadline().min(Instant::now() + per);
           opts
             .clone()
-            .with_budget(CallBudget::from_timeout(per.min(rem)))
+            .with_budget(CallBudget::from_deadline(cap_deadline))
         }
         (Some(_), None) => opts.clone(),
         (None, Some(per)) => opts.clone().with_budget(CallBudget::from_timeout(per)),
         (None, None) => opts.clone(),
       };
-      let res = match attempt_opts.budget.and_then(CallBudget::remaining) {
-        Some(cap) => {
-          match timeout(
-            cap,
-            self.unary_with_opts(service_id, method_id, req, attempt_opts),
-          )
-          .await
-          {
-            Ok(inner) => inner,
-            Err(_) => Err(RpcErr::Timeout),
-          }
-        }
-        None if opts.budget.is_some() => Err(RpcErr::Timeout),
-        None => {
-          self
-            .unary_with_opts(service_id, method_id, req, attempt_opts)
-            .await
-        }
-      };
+      let res = self
+        .unary_with_opts(service_id, method_id, req, attempt_opts)
+        .await;
       match res {
         Ok(resp) => return Ok(resp),
         Err(err @ (RpcErr::Canceled | RpcErr::Status { .. } | RpcErr::Codec(_))) => {

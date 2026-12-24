@@ -87,6 +87,20 @@ impl EndpointStats {
       self.rx_datagrams as f64 / self.rx_batches as f64
     }
   }
+
+  /// Copies transmit-side counters from `src` without overwriting receive-side counters.
+  pub(crate) fn copy_tx_from(&mut self, src: &Self) {
+    self.tx_submits = src.tx_submits;
+    self.tx_datagrams = src.tx_datagrams;
+    self.tx_gso_submits = src.tx_gso_submits;
+    self.tx_gso_segments = src.tx_gso_segments;
+    self.tx_batch_submits = src.tx_batch_submits;
+    self.tx_batch_datagrams = src.tx_batch_datagrams;
+    self.tx_fallback_submits = src.tx_fallback_submits;
+    self.pool_hits = src.pool_hits;
+    self.pool_misses = src.pool_misses;
+    self.send_timeouts = src.send_timeouts;
+  }
 }
 
 /// Reusable per-endpoint datagram buffer pool.

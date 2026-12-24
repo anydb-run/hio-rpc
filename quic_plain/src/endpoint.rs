@@ -5,9 +5,8 @@ use std::{
   collections::VecDeque,
   future::{Future, poll_fn},
   net::SocketAddr,
-  pin::Pin,
   rc::Rc,
-  task::{Context, Poll, Waker},
+  task::{Poll, Waker},
   time::{Duration, Instant},
 };
 
@@ -15,8 +14,9 @@ use hio_exec::{Either, JoinHandle, select, sleep, spawn_local};
 use hio_net::NetCore;
 use hio_quic_core::{
   MAX_UDP,
-  dcid::{DCID_LEN, DCID_TAG, Dcid, DcidRoute, SUFFIX_LEN},
+  dcid::DCID_LEN,
   error::{Error, Result},
+  frame::{Dir, Frame},
   packet::{self, PacketKind, PacketMeta, SPACE_DATA, decode_pn},
 };
 use hio_trait::UdpDriver;
@@ -29,10 +29,13 @@ use crate::{
     EndpointCaps, EndpointStats, PacketPool, RECV_TIMEOUT, flush_batch, probe_caps,
     recv_batch_class, split_gro_segments,
   },
-  conn::{CloseKind, ConnPhase, ConnState, DEFAULT_MAX_UDP, ShortPkt, StreamEntry, decode_hello},
+  conn::{
+    CloseKind, ConnPhase, ConnState, DEFAULT_MAX_UDP, ShortPkt, StreamEntry, decode_hello,
+    fresh_client_dcid, fresh_routed_dcid,
+  },
   protect::PlainProtect,
   stream::PlainStream,
-  waiter::WaiterSet,
+  waiter::{WaiterSet, YieldOnce},
 };
 
 /// Maximum sleep wait between transmit loop polls when idle.
@@ -339,23 +342,6 @@ impl Drop for AcceptBidiGuard<'_> {
   }
 }
 
-/// Cooperative single-poll yield so `rx_task` runs between large transmit bursts.
-struct YieldOnce(bool);
-
-impl Future for YieldOnce {
-  type Output = ();
-
-  fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
-    if self.0 {
-      self.0 = false;
-      cx.waker().wake_by_ref();
-      Poll::Pending
-    } else {
-      Poll::Ready(())
-    }
-  }
-}
-
 /// Per-core `!Send` plaintext QUIC endpoint.
 pub struct PlainEndpoint<D: UdpDriver> {
   inner: Rc<EndpointInner<D>>,
@@ -482,17 +468,7 @@ impl<D: UdpDriver + 'static> PlainEndpoint<D> {
         if sent_any {
           let mut stats = *tx_inner.stats.borrow();
           flush_batch(&tx_inner.sock, gso_max_seg, &mut out, &mut pool, &mut stats).await;
-          let mut target = tx_inner.stats.borrow_mut();
-          target.tx_submits = stats.tx_submits;
-          target.tx_datagrams = stats.tx_datagrams;
-          target.tx_gso_submits = stats.tx_gso_submits;
-          target.tx_gso_segments = stats.tx_gso_segments;
-          target.tx_batch_submits = stats.tx_batch_submits;
-          target.tx_batch_datagrams = stats.tx_batch_datagrams;
-          target.tx_fallback_submits = stats.tx_fallback_submits;
-          target.pool_hits = stats.pool_hits;
-          target.pool_misses = stats.pool_misses;
-          target.send_timeouts = stats.send_timeouts;
+          tx_inner.stats.borrow_mut().copy_tx_from(&stats);
         }
         if tx_inner.closed.get() {
           break;
@@ -699,6 +675,12 @@ impl<D: UdpDriver + 'static> PlainConn<D> {
     self.conn.borrow().peer_draining
   }
 
+  /// Returns `true` when the connection is closing or closed.
+  #[must_use]
+  pub fn is_closing_or_closed(&self) -> bool {
+    self.conn.borrow().is_closing_or_closed()
+  }
+
   /// Returns this side's local destination connection ID.
   pub fn local_dcid(&self) -> [u8; DCID_LEN] {
     self.conn.borrow().local_dcid
@@ -729,6 +711,16 @@ impl<D: UdpDriver + 'static> PlainConn<D> {
       return Err(Error::Draining);
     }
     if conn.next_bidi_id / 4 >= conn.peer_max_streams_bidi {
+      let limit = conn.peer_max_streams_bidi;
+      if conn.streams_blocked_at != Some(limit) {
+        conn.streams_blocked_at = Some(limit);
+        conn.ctrl_li.push_back(Frame::StreamsBlocked {
+          dir: Dir::Bidi,
+          limit,
+        });
+        drop(conn);
+        self.inner.notify_tx();
+      }
       return Err(Error::StreamLimit);
     }
     let id = conn.next_bidi_id;
@@ -794,19 +786,4 @@ impl<D: UdpDriver + 'static> PlainConn<D> {
       YieldOnce(true).await;
     }
   }
-}
-
-fn fresh_routed_dcid(route: DcidRoute) -> [u8; DCID_LEN] {
-  let mut suffix = [0_u8; SUFFIX_LEN];
-  fastrand::fill(&mut suffix);
-  Dcid::from_suffix(route, suffix).encode()
-}
-
-fn fresh_client_dcid() -> [u8; DCID_LEN] {
-  let mut out = [0_u8; DCID_LEN];
-  fastrand::fill(&mut out);
-  if out[0] == DCID_TAG {
-    out[0] ^= 0x80;
-  }
-  out
 }

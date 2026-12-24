@@ -9,7 +9,7 @@ use std::{
 
 use hio_quic_core::{
   error::Error,
-  frame::{self, AckRange, Frame, FrameRef},
+  frame::{self, AckRange, Dir, Frame, FrameRef},
   packet::{KEY_PHASE_BIT, SPACE_DATA},
   stream::MAX_SEND_BUF,
   varint::Reader,
@@ -232,6 +232,25 @@ impl ConnState {
             });
           }
         }
+        FrameRef::Owned(Frame::MaxStreams { dir, max }) => {
+          ack_eliciting = true;
+          if dir == Dir::Bidi && max > self.peer_max_streams_bidi {
+            self.peer_max_streams_bidi = max;
+            self.streams_blocked_at = None;
+          }
+        }
+        FrameRef::Owned(Frame::StreamsBlocked { dir, limit }) => {
+          ack_eliciting = true;
+          if dir == Dir::Bidi {
+            self.maybe_grant_streams_bidi();
+            if self.local_max_streams_bidi > limit {
+              self.ctrl_li.push_back(Frame::MaxStreams {
+                dir: Dir::Bidi,
+                max: self.local_max_streams_bidi,
+              });
+            }
+          }
+        }
         FrameRef::Owned(Frame::ConnectionClose { .. }) => {
           self.close_with_kind(CloseKind::Closed, now, false);
           return;
@@ -316,8 +335,10 @@ impl ConnState {
       | Frame::StopSending { .. }
       | Frame::MaxData(_)
       | Frame::MaxStreamData { .. }
+      | Frame::MaxStreams { .. }
       | Frame::DataBlocked(_)
       | Frame::StreamDataBlocked { .. }
+      | Frame::StreamsBlocked { .. }
       | Frame::HandshakeDone => {
         self.retry_li[space].push_back(frame);
       }
@@ -357,7 +378,7 @@ impl ConnState {
         self.ctrl_li.push_back(Frame::StopSending { id, code: 0 });
         return true;
       }
-      if id / 4 >= self.cfg.max_streams_bidi {
+      if id / 4 >= self.local_max_streams_bidi {
         self.close_with_error(&Error::StreamLimit, now, true);
         return false;
       }
