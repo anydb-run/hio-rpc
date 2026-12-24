@@ -227,6 +227,20 @@ impl Assembler {
   pub fn complete(&self) -> bool {
     self.final_size == Some(self.read_off)
   }
+
+  /// Absolute offset of the first buffered byte.
+  #[must_use]
+  #[inline]
+  pub const fn base(&self) -> u64 {
+    self.base
+  }
+
+  /// Current internal buffer length in bytes.
+  #[must_use]
+  #[inline]
+  pub fn buf_len(&self) -> usize {
+    self.buf.len()
+  }
 }
 
 /// Offset, length and FIN flag of one new stream frame.
@@ -492,7 +506,3 @@ impl Stream {
     }
   }
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/stream.rs"]
-mod tests;

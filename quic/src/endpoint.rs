@@ -986,7 +986,7 @@ impl<D: UdpDriver> Endpoint<D> {
           conn.ack_deadline,
           conn.recovery.pto_count,
           conn.recovery.inflight_byte,
-          conn.recovery.cubic.cwnd,
+          conn.recovery.cwnd(),
           conn.send_data,
           conn.send_max_data,
           conn.recv_read,

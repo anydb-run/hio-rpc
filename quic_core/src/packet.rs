@@ -525,7 +525,3 @@ pub fn encode_retry_with(
   let tag = tag_fn(&out[start..]);
   out.extend_from_slice(&tag);
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/packet.rs"]
-mod test;

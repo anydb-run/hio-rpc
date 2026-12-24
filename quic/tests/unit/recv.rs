@@ -869,7 +869,7 @@ fn datagram_too_long_halves_the_path_and_replays_the_flight() {
 
   assert!(conn.shrink_path(now));
   assert_eq!(conn.max_dgram, 4096);
-  assert_eq!(conn.recovery.cubic.cwnd, 14_720);
+  assert_eq!(conn.recovery.cwnd(), 14_720);
   assert_eq!(conn.recovery.inflight_byte, 0);
   assert_eq!(conn.retry_li[SPACE_DATA].pop_front(), Some(frame));
 
