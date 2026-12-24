@@ -19,5 +19,8 @@ pub use codec::{decode_msg, encode_msg};
 pub use ctx::{CallBudget, CallCtx, CancelFut, CancelHandle, CancelToken};
 pub use error::{ERR_CANCELED, ERR_DEADLINE_EXCEEDED, ERR_OVERLOADED, RpcErr, RpcResult};
 pub use frame::{FRAME_VER, MsgKind, RpcFrame, read_frame, read_frame_limited, write_frame};
-pub use idem::{IdemBegin, IdemGuard, IdemOutcome, IdemState, IdemTable, IdemWait};
+pub use idem::{
+  DEFAULT_IDEM_CAP, DEFAULT_IDEM_TTL, IDEM_DONE_ERR, IDEM_DONE_OK, IDEM_IN_FLIGHT, IDEM_UNKNOWN,
+  IdemBegin, IdemGuard, IdemOutcome, IdemQueryStatus, IdemState, IdemTable, IdemWait,
+};
 pub use server::{RpcHandler, RpcServer, ServerLimits, ServerMetrics, send_err};

@@ -12,6 +12,31 @@ use std::{
 
 use ihash::{HashMap, HashMapExt};
 
+/// Default maximum tracked idempotency entries per server slot.
+pub const DEFAULT_IDEM_CAP: usize = 4096;
+/// Default retention window for committed idempotency outcomes.
+pub const DEFAULT_IDEM_TTL: Duration = Duration::from_secs(60);
+
+/// Wire lifecycle state: unknown or expired.
+pub const IDEM_UNKNOWN: u8 = 0;
+/// Wire lifecycle state: first attempt currently executing.
+pub const IDEM_IN_FLIGHT: u8 = 1;
+/// Wire lifecycle state: committed with success.
+pub const IDEM_DONE_OK: u8 = 2;
+/// Wire lifecycle state: committed with deterministic error.
+pub const IDEM_DONE_ERR: u8 = 3;
+
+/// Wire-ready idempotency query status mapped from [`IdemTable::query`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IdemQueryStatus {
+  /// Lifecycle state (`IDEM_UNKNOWN` / `IDEM_IN_FLIGHT` / `IDEM_DONE_OK` / `IDEM_DONE_ERR`).
+  pub state: u8,
+  /// Status code when `state == IDEM_DONE_ERR`.
+  pub err_code: u16,
+  /// Error detail when `state == IDEM_DONE_ERR`.
+  pub err_msg: String,
+}
+
 /// Committed terminal outcome recorded for an idempotency key.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IdemOutcome {
@@ -297,6 +322,32 @@ impl IdemTable {
     })
   }
 
+  /// Queries `key` and maps its lifecycle state into wire-ready status fields.
+  pub fn query_status(&self, key: u64) -> IdemQueryStatus {
+    match self.query(key) {
+      None => IdemQueryStatus {
+        state: IDEM_UNKNOWN,
+        err_code: 0,
+        err_msg: String::new(),
+      },
+      Some(IdemState::InFlight) => IdemQueryStatus {
+        state: IDEM_IN_FLIGHT,
+        err_code: 0,
+        err_msg: String::new(),
+      },
+      Some(IdemState::Done(IdemOutcome::Ok(_))) => IdemQueryStatus {
+        state: IDEM_DONE_OK,
+        err_code: 0,
+        err_msg: String::new(),
+      },
+      Some(IdemState::Done(IdemOutcome::Err { code, msg })) => IdemQueryStatus {
+        state: IDEM_DONE_ERR,
+        err_code: code,
+        err_msg: msg.into_string(),
+      },
+    }
+  }
+
   /// Number of tracked entries (in-flight and uncommitted/unexpired done).
   #[inline]
   pub fn len(&self) -> usize {
@@ -307,5 +358,11 @@ impl IdemTable {
   #[inline]
   pub fn is_empty(&self) -> bool {
     self.inner.borrow().entries.is_empty()
+  }
+}
+
+impl Default for IdemTable {
+  fn default() -> Self {
+    Self::new(DEFAULT_IDEM_CAP, DEFAULT_IDEM_TTL)
   }
 }
