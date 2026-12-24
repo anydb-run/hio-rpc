@@ -13,7 +13,7 @@ use std::{
   time::{Duration, Instant},
 };
 
-use ihash::{HashMap, HashMapExt};
+use ihash::HashMap;
 
 use crate::{
   frame::{AckRange, Frame},
