@@ -3,11 +3,11 @@
 use std::time::Duration;
 
 use super::{
-  LT_COOLDOWN_SPAN_MS, LT_LOCK_MIN_SPAN_MS, WanHighspeed, us_to_ms,
   super::{
     core_state::{AckSample, MSS_BYTE, UNSET_US},
     rate::{MinMax, byte_per_sec, micro, mul_div, mul_div_ppm},
   },
+  LT_COOLDOWN_SPAN_MS, LT_LOCK_MIN_SPAN_MS, WanHighspeed, us_to_ms,
 };
 
 pub(crate) const BW_WIN: usize = 10;

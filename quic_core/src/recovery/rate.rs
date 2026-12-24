@@ -340,12 +340,7 @@ impl DeliveryRateEstimator {
 
   /// Advances `delivered` and updates `rs` from the newest-sent packet acknowledged in this batch.
   #[inline]
-  pub fn on_packet_acked(
-    &mut self,
-    pkt: AckedPktRate,
-    ack_now_ns: u64,
-    rs: &mut RateSample,
-  ) {
+  pub fn on_packet_acked(&mut self, pkt: AckedPktRate, ack_now_ns: u64, rs: &mut RateSample) {
     self.delivered = self.delivered.saturating_add(pkt.size);
     self.delivered_ns = ack_now_ns;
 
@@ -357,8 +352,9 @@ impl DeliveryRateEstimator {
       rs.prior_delivered = pkt.pkt_state.delivered;
       rs.is_app_limited = pkt.pkt_state.app_limited;
       rs.send_elapsed_us = u64::from(pkt.pkt_state.first_sent_delta_us);
-      let pkt_deliv_ns =
-        pkt.sent_ns.saturating_sub(u64::from(pkt.pkt_state.delivered_delta_us) * 1_000);
+      let pkt_deliv_ns = pkt
+        .sent_ns
+        .saturating_sub(u64::from(pkt.pkt_state.delivered_delta_us) * 1_000);
       rs.ack_elapsed_us = ack_now_ns.saturating_sub(pkt_deliv_ns) / 1_000;
       rs.valid = true;
       self.first_sent_ns = self.first_sent_ns.max(pkt.sent_ns);

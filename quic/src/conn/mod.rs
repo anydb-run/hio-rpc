@@ -366,7 +366,11 @@ impl Conn {
       crypto_sent: [0; SPACE_CNT],
       crypto_recv: from_fn(|_| Assembler::default()),
       highest_space: SPACE_INITIAL,
-      recovery: Recovery::new(now, Duration::from_millis(cfg.max_ack_delay_ms)),
+      recovery: Recovery::new_with_mode(
+        now,
+        Duration::from_millis(cfg.max_ack_delay_ms),
+        cfg.cc_mode,
+      ),
       stream: HashMap::new(),
       send_ready: VecDeque::new(),
       done_cand: Vec::new(),

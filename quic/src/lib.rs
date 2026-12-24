@@ -42,6 +42,9 @@ pub use dcid::Dcid;
 pub use endpoint::Endpoint;
 pub use error::{Error, Result};
 pub use handle::{QuicConn, QuicRecvStream, QuicSendStream, QuicStream};
-pub use hio_quic_core::Error as CoreError;
 #[doc(hidden)]
 pub use hio_quic_core::varint;
+pub use hio_quic_core::{
+  Error as CoreError,
+  recovery::{CcMode, PathTelemetry},
+};

@@ -10,6 +10,8 @@
 use std::array::from_fn;
 use std::{cell::RefCell, net::SocketAddr, rc::Rc, time::Instant};
 
+use hio_quic_core::recovery::PathTelemetry;
+
 use crate::{
   conn::{Conn, ConnStat},
   endpoint::{Inner, Notify, Wait},
@@ -104,6 +106,18 @@ impl QuicConn {
   /// Whether the handshake completed.
   pub fn is_established(&self) -> bool {
     self.read(Conn::established).unwrap_or(false)
+  }
+
+  /// Returns `true` when the connection is draining or closed.
+  #[must_use]
+  pub fn is_closed(&self) -> bool {
+    !self.read(Conn::is_open).unwrap_or(false)
+  }
+
+  /// Returns a zero-overhead read-only congestion and RTT telemetry snapshot.
+  #[must_use]
+  pub fn telemetry(&self) -> Option<PathTelemetry> {
+    self.read(|conn| conn.recovery.telemetry())
   }
 
   /// Encodes one frame into a protected 1-RTT datagram without queueing it.

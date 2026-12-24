@@ -9,15 +9,18 @@
 mod batch;
 mod conn;
 mod endpoint;
+mod endpoint_set;
 mod protect;
 mod stream;
 mod waiter;
 
 pub use batch::{EndpointCaps, EndpointStats, split_gro_segments};
 pub use endpoint::{PlainCfg, PlainConn, PlainEndpoint};
+pub use endpoint_set::PlainEndpointSet;
 pub use hio_quic_core::{
   dcid::{DCID_LEN, DCID_TAG, Dcid, DcidRoute},
   error::{Error, Result},
+  recovery::{CcMode, PathTelemetry},
 };
 pub use protect::{PlainMode, PlainProtect};
 pub use stream::PlainStream;

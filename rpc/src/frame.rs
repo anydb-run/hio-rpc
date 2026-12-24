@@ -10,7 +10,10 @@ use hio_quic_core::error::Error as QuicErr;
 use hio_quic_plain::PlainStream;
 use hio_trait::UdpDriver;
 
-use crate::error::{RpcErr, RpcResult};
+use crate::{
+  conn::RpcStream,
+  error::{RpcErr, RpcResult},
+};
 
 /// Wire version byte for RPC frames.
 pub const FRAME_VER: u8 = 2;
@@ -175,36 +178,41 @@ impl RpcFrame {
   }
 }
 
+/// Writes one RPC frame onto any [`RpcStream`].
+pub async fn write_rpc_frame<S: RpcStream>(
+  stream: &mut S,
+  frame: &RpcFrame,
+  finish: bool,
+) -> RpcResult<()> {
+  let bytes = frame.encode()?;
+  if finish {
+    stream.send_and_finish(&bytes).await
+  } else {
+    stream.send(&bytes).await
+  }
+}
+
 /// Writes one RPC frame onto `stream`.
 pub async fn write_frame<D: UdpDriver + 'static>(
   stream: &mut PlainStream<D>,
   frame: &RpcFrame,
   finish: bool,
 ) -> RpcResult<()> {
-  let bytes = frame.encode()?;
-  let res = if finish {
-    stream.send_and_finish(&bytes).await
-  } else {
-    stream.send(&bytes).await
-  };
-  res.map_err(map_quic_err)
+  write_rpc_frame(stream, frame, finish).await
 }
 
-/// Reads the next RPC frame from `stream`, rejecting payloads larger than `max_payload_bytes`.
-pub async fn read_frame_limited<D: UdpDriver + 'static>(
-  stream: &mut PlainStream<D>,
+/// Reads the next RPC frame from any [`RpcStream`], rejecting payloads larger than `max_payload_bytes`.
+pub async fn read_rpc_frame_limited<S: RpcStream>(
+  stream: &mut S,
   max_payload_bytes: usize,
 ) -> RpcResult<Option<RpcFrame>> {
-  let first = stream.recv_chunk(1).await.map_err(map_quic_err)?;
+  let first = stream.recv_chunk(1).await?;
   if first.is_empty() {
     return Ok(None);
   }
   let mut head = Vec::with_capacity(FIXED_HEAD_LEN);
   head.push(first[0]);
-  let rest = stream
-    .recv_exact(FIXED_HEAD_LEN - 1)
-    .await
-    .map_err(map_quic_err)?;
+  let rest = stream.recv_exact(FIXED_HEAD_LEN - 1).await?;
   head.extend_from_slice(&rest);
 
   if head[0] != FRAME_VER {
@@ -229,7 +237,7 @@ pub async fn read_frame_limited<D: UdpDriver + 'static>(
     return Err(RpcErr::Codec(Box::from("rpc payload exceeds limit")));
   }
   let timeout_ms = if flags & FLAG_TIMEOUT != 0 {
-    let b = stream.recv_exact(8).await.map_err(map_quic_err)?;
+    let b = stream.recv_exact(8).await?;
     Some(u64::from_le_bytes([
       b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
     ]))
@@ -237,7 +245,7 @@ pub async fn read_frame_limited<D: UdpDriver + 'static>(
     None
   };
   let hlc_ms = if flags & FLAG_HLC != 0 {
-    let b = stream.recv_exact(8).await.map_err(map_quic_err)?;
+    let b = stream.recv_exact(8).await?;
     Some(u64::from_le_bytes([
       b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
     ]))
@@ -245,7 +253,7 @@ pub async fn read_frame_limited<D: UdpDriver + 'static>(
     None
   };
   let idem_key = if flags & FLAG_IDEM != 0 {
-    let b = stream.recv_exact(8).await.map_err(map_quic_err)?;
+    let b = stream.recv_exact(8).await?;
     Some(u64::from_le_bytes([
       b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
     ]))
@@ -253,7 +261,7 @@ pub async fn read_frame_limited<D: UdpDriver + 'static>(
     None
   };
   let payload = if payload_len > 0 {
-    stream.recv_exact(payload_len).await.map_err(map_quic_err)?
+    stream.recv_exact(payload_len).await?
   } else {
     Vec::new()
   };
@@ -270,11 +278,24 @@ pub async fn read_frame_limited<D: UdpDriver + 'static>(
   }))
 }
 
+/// Reads the next RPC frame from any [`RpcStream`], or returns `Ok(None)` on clean EOF.
+pub async fn read_rpc_frame<S: RpcStream>(stream: &mut S) -> RpcResult<Option<RpcFrame>> {
+  read_rpc_frame_limited(stream, MAX_PAYLOAD_LEN).await
+}
+
+/// Reads the next RPC frame from `stream`, rejecting payloads larger than `max_payload_bytes`.
+pub async fn read_frame_limited<D: UdpDriver + 'static>(
+  stream: &mut PlainStream<D>,
+  max_payload_bytes: usize,
+) -> RpcResult<Option<RpcFrame>> {
+  read_rpc_frame_limited(stream, max_payload_bytes).await
+}
+
 /// Reads the next RPC frame from `stream`, or returns `Ok(None)` on clean EOF.
 pub async fn read_frame<D: UdpDriver + 'static>(
   stream: &mut PlainStream<D>,
 ) -> RpcResult<Option<RpcFrame>> {
-  read_frame_limited(stream, MAX_PAYLOAD_LEN).await
+  read_rpc_frame(stream).await
 }
 
 pub(crate) fn map_quic_err(err: QuicErr) -> RpcErr {

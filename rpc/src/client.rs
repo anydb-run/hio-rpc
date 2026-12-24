@@ -1,16 +1,21 @@
 //! Per-core `!Send` RPC client with monotonic budgets, cancellation, and idempotent retry.
 
-use std::time::{Duration, Instant};
+use std::{
+  net::SocketAddr,
+  time::{Duration, Instant},
+};
 
 use hio_exec::{Either, select, sleep, timeout};
+use hio_quic_core::recovery::PathTelemetry;
 use hio_quic_plain::{PlainConn, PlainStream};
 use hio_trait::UdpDriver;
 
 use crate::{
   codec::{decode_msg, encode_msg},
+  conn::{RpcConn, RpcStream},
   ctx::{CallBudget, CancelToken},
   error::{ERR_CANCELED, ERR_DEADLINE_EXCEEDED, ERR_OVERLOADED, RpcErr, RpcResult},
-  frame::{MsgKind, RpcFrame, map_quic_err, read_frame, write_frame},
+  frame::{MsgKind, RpcFrame, read_rpc_frame, write_rpc_frame},
 };
 
 /// Bounded wait for sending a best-effort out-of-band cancel frame.
@@ -66,7 +71,7 @@ impl CallOpts {
   }
 }
 
-/// Retry policy for [`RpcClient::unary_idempotent_retry`].
+/// Retry policy for [`RpcClient::unary_idempotent_retry`] and [`ConnRpcClient::unary_idempotent_retry`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RetryPolicy {
   /// Optional per-attempt timeout cap (further bounded by the shared [`CallBudget`]).
@@ -98,12 +103,12 @@ impl RetryPolicy {
   }
 }
 
-/// Client bound to one [`PlainConn`] supporting all 4 gRPC-style call patterns.
-pub struct RpcClient<D: UdpDriver> {
-  conn: PlainConn<D>,
+/// Generic per-core `!Send` RPC client bound to any [`RpcConn`] implementation.
+pub struct ConnRpcClient<C: RpcConn> {
+  conn: C,
 }
 
-impl<D: UdpDriver> Clone for RpcClient<D> {
+impl<C: RpcConn> Clone for ConnRpcClient<C> {
   fn clone(&self) -> Self {
     Self {
       conn: self.conn.clone(),
@@ -111,13 +116,36 @@ impl<D: UdpDriver> Clone for RpcClient<D> {
   }
 }
 
-impl<D: UdpDriver + 'static> RpcClient<D> {
-  /// Wraps an established plaintext QUIC connection.
-  pub fn new(conn: PlainConn<D>) -> Self {
+impl<C: RpcConn> ConnRpcClient<C> {
+  /// Wraps an established [`RpcConn`].
+  #[must_use]
+  pub fn new(conn: C) -> Self {
     Self { conn }
   }
 
+  /// Borrows the underlying [`RpcConn`].
+  #[must_use]
+  #[inline]
+  pub fn conn(&self) -> &C {
+    &self.conn
+  }
+
+  /// Returns the remote peer socket address.
+  #[must_use]
+  #[inline]
+  pub fn peer_addr(&self) -> SocketAddr {
+    self.conn.peer_addr()
+  }
+
+  /// Returns a live zero-overhead telemetry snapshot of the underlying path.
+  #[must_use]
+  #[inline]
+  pub fn telemetry(&self) -> PathTelemetry {
+    self.conn.telemetry()
+  }
+
   /// Returns `true` when the remote server generation has entered hot-restart drain.
+  #[must_use]
   pub fn is_peer_draining(&self) -> bool {
     self.conn.is_peer_draining()
   }
@@ -125,7 +153,7 @@ impl<D: UdpDriver + 'static> RpcClient<D> {
   /// Returns `true` when the underlying connection is closing or closed.
   #[must_use]
   pub fn is_closed(&self) -> bool {
-    self.conn.is_closing_or_closed()
+    self.conn.is_closed()
   }
 
   /// Executes a unary RPC call encoded with `icode`, with optional explicit timeout.
@@ -151,16 +179,29 @@ impl<D: UdpDriver + 'static> RpcClient<D> {
     req: &Req,
     opts: CallOpts,
   ) -> RpcResult<Resp> {
+    let payload = encode_msg(req)?;
+    let bytes = self
+      .unary_raw_with_opts(service_id, method_id, payload, opts)
+      .await?;
+    decode_msg(&bytes)
+  }
+
+  /// Executes a pre-encoded unary RPC call honoring budget, cancellation, and metadata options.
+  pub(crate) async fn unary_raw_with_opts(
+    &self,
+    service_id: u32,
+    method_id: u32,
+    payload: Vec<u8>,
+    opts: CallOpts,
+  ) -> RpcResult<Vec<u8>> {
     if opts.cancel.as_ref().is_some_and(CancelToken::is_canceled) {
       return Err(RpcErr::Canceled);
     }
     if opts.budget.is_some_and(CallBudget::is_expired) {
       return Err(RpcErr::Timeout);
     }
-    let payload = encode_msg(req)?;
     let mut stream = self.open_stream()?;
     let target_stream_id = stream.id();
-    // Recompute remaining budget after opening the stream so queueing/open delay is deducted.
     let timeout_ms = match opts.budget {
       Some(b) => match b.remaining_ms() {
         Some(ms) => Some(ms),
@@ -174,10 +215,10 @@ impl<D: UdpDriver + 'static> RpcClient<D> {
       .with_idem_key(opts.idem_key);
 
     let call_fut = async {
-      write_frame(&mut stream, &frame, true).await?;
-      let resp = read_frame(&mut stream).await?.ok_or(RpcErr::Closed)?;
+      write_rpc_frame(&mut stream, &frame, true).await?;
+      let resp = read_rpc_frame(&mut stream).await?.ok_or(RpcErr::Closed)?;
       match resp.kind {
-        MsgKind::RespOk => decode_msg(&resp.payload),
+        MsgKind::RespOk => Ok(resp.payload),
         MsgKind::RespErr => Err(map_status_err(resp.err_code, &resp.payload)),
         MsgKind::Cancel => Err(RpcErr::Canceled),
         _ => Err(RpcErr::Codec(Box::from("unexpected unary response kind"))),
@@ -211,7 +252,6 @@ impl<D: UdpDriver + 'static> RpcClient<D> {
     drop(stream);
     let final_res = match opts.budget {
       Some(b) if !matches!(raced, Err(RpcErr::Canceled)) => {
-        // Re-check monotonic expiry when transport returned an unexpected late result.
         if b.is_expired() && matches!(raced, Err(RpcErr::Closed | RpcErr::Timeout)) {
           Err(RpcErr::Timeout)
         } else {
@@ -231,10 +271,6 @@ impl<D: UdpDriver + 'static> RpcClient<D> {
   }
 
   /// Executes a unary RPC with bounded retries sharing one monotonic [`CallBudget`].
-  ///
-  /// Only retries transient transport errors (`Timeout`, `Closed`, `Transport`,
-  /// `Draining`, `Overloaded`). Always reuses `opts.idem_key` so the server can
-  /// deduplicate committed writes.
   pub async fn unary_idempotent_retry<Req: icode::Encode, Resp: for<'a> icode::Decode<'a>>(
     &self,
     service_id: u32,
@@ -301,19 +337,19 @@ impl<D: UdpDriver + 'static> RpcClient<D> {
     Err(last_err)
   }
 
-  /// Opens a raw bidirectional stream for server-streaming, client-streaming, or bidi-streaming calls.
-  pub fn open_stream(&self) -> RpcResult<PlainStream<D>> {
-    self.conn.open_bidi().map_err(map_quic_err)
+  /// Opens a raw bidirectional stream for streaming RPC calls.
+  pub fn open_stream(&self) -> RpcResult<C::Stream> {
+    self.conn.open_bidi()
   }
 
   /// Sends a cancellation frame on `stream`.
   pub async fn cancel(
     &self,
-    stream: &mut PlainStream<D>,
+    stream: &mut C::Stream,
     service_id: u32,
     method_id: u32,
   ) -> RpcResult<()> {
-    write_frame(
+    write_rpc_frame(
       stream,
       &RpcFrame::new(MsgKind::Cancel, service_id, method_id, Vec::new()),
       true,
@@ -321,7 +357,7 @@ impl<D: UdpDriver + 'static> RpcClient<D> {
     .await
   }
 
-  /// Sends an out-of-band cancellation frame targeting `target_stream_id` on the same connection.
+  /// Sends an out-of-band cancellation frame targeting `target_stream_id`.
   pub async fn cancel_stream(
     &self,
     service_id: u32,
@@ -329,7 +365,7 @@ impl<D: UdpDriver + 'static> RpcClient<D> {
     target_stream_id: u64,
   ) -> RpcResult<()> {
     let mut stream = self.open_stream()?;
-    write_frame(
+    write_rpc_frame(
       &mut stream,
       &RpcFrame::new(
         MsgKind::Cancel,
@@ -343,7 +379,122 @@ impl<D: UdpDriver + 'static> RpcClient<D> {
   }
 }
 
-fn map_status_err(code: u16, payload: &[u8]) -> RpcErr {
+/// Client bound to one [`PlainConn`] supporting all 4 gRPC-style call patterns.
+pub struct RpcClient<D: UdpDriver> {
+  inner: ConnRpcClient<PlainConn<D>>,
+}
+
+impl<D: UdpDriver> Clone for RpcClient<D> {
+  fn clone(&self) -> Self {
+    Self {
+      inner: self.inner.clone(),
+    }
+  }
+}
+
+impl<D: UdpDriver + 'static> RpcClient<D> {
+  /// Wraps an established plaintext QUIC connection.
+  pub fn new(conn: PlainConn<D>) -> Self {
+    Self {
+      inner: ConnRpcClient::new(conn),
+    }
+  }
+
+  /// Returns a view of this client as a generic [`ConnRpcClient`].
+  #[must_use]
+  #[inline]
+  pub fn as_conn_client(&self) -> &ConnRpcClient<PlainConn<D>> {
+    &self.inner
+  }
+
+  /// Returns live path telemetry from the underlying QUIC recovery state.
+  #[must_use]
+  #[inline]
+  pub fn telemetry(&self) -> PathTelemetry {
+    self.inner.telemetry()
+  }
+
+  /// Returns `true` when the remote server generation has entered hot-restart drain.
+  pub fn is_peer_draining(&self) -> bool {
+    self.inner.is_peer_draining()
+  }
+
+  /// Returns `true` when the underlying connection is closing or closed.
+  #[must_use]
+  pub fn is_closed(&self) -> bool {
+    self.inner.is_closed()
+  }
+
+  /// Executes a unary RPC call encoded with `icode`, with optional explicit timeout.
+  pub async fn unary<Req: icode::Encode, Resp: for<'a> icode::Decode<'a>>(
+    &self,
+    service_id: u32,
+    method_id: u32,
+    req: &Req,
+    deadline: Option<Duration>,
+  ) -> RpcResult<Resp> {
+    self.inner.unary(service_id, method_id, req, deadline).await
+  }
+
+  /// Executes a unary RPC call honoring monotonic budget, cancellation, and metadata options.
+  pub async fn unary_with_opts<Req: icode::Encode, Resp: for<'a> icode::Decode<'a>>(
+    &self,
+    service_id: u32,
+    method_id: u32,
+    req: &Req,
+    opts: CallOpts,
+  ) -> RpcResult<Resp> {
+    self
+      .inner
+      .unary_with_opts(service_id, method_id, req, opts)
+      .await
+  }
+
+  /// Executes a unary RPC with bounded retries sharing one monotonic [`CallBudget`].
+  pub async fn unary_idempotent_retry<Req: icode::Encode, Resp: for<'a> icode::Decode<'a>>(
+    &self,
+    service_id: u32,
+    method_id: u32,
+    req: &Req,
+    opts: CallOpts,
+    policy: RetryPolicy,
+  ) -> RpcResult<Resp> {
+    self
+      .inner
+      .unary_idempotent_retry(service_id, method_id, req, opts, policy)
+      .await
+  }
+
+  /// Opens a raw bidirectional stream for server-streaming, client-streaming, or bidi-streaming calls.
+  pub fn open_stream(&self) -> RpcResult<PlainStream<D>> {
+    self.inner.open_stream()
+  }
+
+  /// Sends a cancellation frame on `stream`.
+  pub async fn cancel(
+    &self,
+    stream: &mut PlainStream<D>,
+    service_id: u32,
+    method_id: u32,
+  ) -> RpcResult<()> {
+    self.inner.cancel(stream, service_id, method_id).await
+  }
+
+  /// Sends an out-of-band cancellation frame targeting `target_stream_id` on the same connection.
+  pub async fn cancel_stream(
+    &self,
+    service_id: u32,
+    method_id: u32,
+    target_stream_id: u64,
+  ) -> RpcResult<()> {
+    self
+      .inner
+      .cancel_stream(service_id, method_id, target_stream_id)
+      .await
+  }
+}
+
+pub(crate) fn map_status_err(code: u16, payload: &[u8]) -> RpcErr {
   match code {
     ERR_DEADLINE_EXCEEDED => RpcErr::Timeout,
     ERR_CANCELED => RpcErr::Canceled,

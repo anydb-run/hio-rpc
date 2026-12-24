@@ -4,6 +4,7 @@ use std::{
   cell::RefCell,
   collections::VecDeque,
   future::Future,
+  net::SocketAddr,
   pin::Pin,
   rc::Rc,
   task::{Context, Poll, Waker},
@@ -12,7 +13,9 @@ use std::{
 
 use hio_exec::{Either, JoinHandle, select, sleep, spawn_local};
 use hio_quic_core::error::Error as QuicErr;
-use hio_quic_plain::{EndpointCaps, EndpointStats, PlainEndpoint, PlainStream};
+use hio_quic_plain::{
+  EndpointCaps, EndpointStats, PlainConn, PlainEndpoint, PlainEndpointSet, PlainStream,
+};
 use hio_trait::UdpDriver;
 use ihash::{HashMap, HashMapExt};
 
@@ -332,35 +335,102 @@ impl<D: UdpDriver + 'static> RpcServer<D> {
         Err(QuicErr::Draining) => return Ok(()),
         Err(e) => return Err(RpcErr::Transport(e.to_string().into())),
       };
-      let h = handler.clone();
-      let state = Rc::clone(&self.state);
-      spawn_local(async move {
-        let cancels = Rc::new(RefCell::new(HashMap::new()));
-        let tasks = Rc::new(RefCell::new(HashMap::new()));
-        state.borrow_mut().metrics.active_conn_tasks += 1;
-        let _conn_guard = ConnGuard {
-          state: Rc::clone(&state),
-          cancels: Rc::clone(&cancels),
-          tasks: Rc::clone(&tasks),
-        };
-        while let Ok(stream) = conn.accept_bidi().await {
-          let stream_id = stream.id();
-          let h_inner = h.clone();
-          let st_inner = Rc::clone(&state);
-          let cancels_inner = Rc::clone(&cancels);
-          let tasks_inner = Rc::clone(&tasks);
-          let handle = spawn_local(async move {
-            let _task_guard = StreamTaskGuard {
-              tasks: tasks_inner,
-              stream_id,
-            };
-            dispatch_stream(h_inner, st_inner, cancels_inner, stream).await;
-          });
-          tasks.borrow_mut().insert(stream_id, handle);
-        }
-      });
+      spawn_conn_task(&self.state, conn, handler.clone());
     }
   }
+}
+
+/// Multi-socket per-core `!Send` RPC server backed by a [`PlainEndpointSet`].
+pub struct RpcSetServer<D: UdpDriver> {
+  set: PlainEndpointSet<D>,
+  state: Rc<RefCell<ServerState>>,
+}
+
+impl<D: UdpDriver + 'static> RpcSetServer<D> {
+  /// Wraps a multi-socket [`PlainEndpointSet`] with default [`ServerLimits`].
+  #[must_use]
+  pub fn new(set: PlainEndpointSet<D>) -> Self {
+    Self::with_limits(set, ServerLimits::default())
+  }
+
+  /// Wraps a multi-socket [`PlainEndpointSet`] with explicit [`ServerLimits`].
+  #[must_use]
+  pub fn with_limits(set: PlainEndpointSet<D>, limits: ServerLimits) -> Self {
+    Self {
+      set,
+      state: Rc::new(RefCell::new(ServerState::new(limits))),
+    }
+  }
+
+  /// Returns all local socket addresses bound by the underlying endpoint set.
+  pub fn local_addr_li(&self) -> RpcResult<Vec<SocketAddr>> {
+    self
+      .set
+      .local_addr_li()
+      .map_err(|e| RpcErr::Transport(e.to_string().into()))
+  }
+
+  /// Signals graceful hot-restart draining across all sockets in the set.
+  pub fn begin_drain(&self) {
+    self.set.begin_drain();
+  }
+
+  /// Returns `true` when the set is draining.
+  #[must_use]
+  pub fn is_draining(&self) -> bool {
+    self.set.is_draining()
+  }
+
+  /// Returns live admission, cancellation, and connection task counters.
+  #[must_use]
+  pub fn metrics(&self) -> ServerMetrics {
+    self.state.borrow().metrics
+  }
+
+  /// Runs the accept loop across all sockets until draining or closure.
+  pub async fn serve<H: RpcHandler<D> + Clone + 'static>(&self, handler: H) -> RpcResult<()> {
+    loop {
+      let conn = match self.set.accept().await {
+        Ok(c) => c,
+        Err(QuicErr::Draining) => return Ok(()),
+        Err(e) => return Err(RpcErr::Transport(e.to_string().into())),
+      };
+      spawn_conn_task(&self.state, conn, handler.clone());
+    }
+  }
+}
+
+fn spawn_conn_task<D: UdpDriver + 'static, H: RpcHandler<D> + Clone + 'static>(
+  state: &Rc<RefCell<ServerState>>,
+  conn: PlainConn<D>,
+  handler: H,
+) {
+  let state = Rc::clone(state);
+  spawn_local(async move {
+    let cancels = Rc::new(RefCell::new(HashMap::new()));
+    let tasks = Rc::new(RefCell::new(HashMap::new()));
+    state.borrow_mut().metrics.active_conn_tasks += 1;
+    let _conn_guard = ConnGuard {
+      state: Rc::clone(&state),
+      cancels: Rc::clone(&cancels),
+      tasks: Rc::clone(&tasks),
+    };
+    while let Ok(stream) = conn.accept_bidi().await {
+      let stream_id = stream.id();
+      let h_inner = handler.clone();
+      let st_inner = Rc::clone(&state);
+      let cancels_inner = Rc::clone(&cancels);
+      let tasks_inner = Rc::clone(&tasks);
+      let handle = spawn_local(async move {
+        let _task_guard = StreamTaskGuard {
+          tasks: tasks_inner,
+          stream_id,
+        };
+        dispatch_stream(h_inner, st_inner, cancels_inner, stream).await;
+      });
+      tasks.borrow_mut().insert(stream_id, handle);
+    }
+  });
 }
 
 async fn dispatch_stream<D: UdpDriver + 'static, H: RpcHandler<D> + 'static>(

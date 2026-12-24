@@ -1,9 +1,9 @@
 use std::time::{Duration, Instant};
 
 use hio_quic_core::{
-  frame::Frame,
+  frame::{AckRange, Frame},
   packet::SPACE_DATA,
-  recovery::{CcMode, CongestionSpi, MAX_DATAGRAM, Recovery, SentPacket},
+  recovery::{CcEngine, CcMode, CongestionSpi, MAX_DATAGRAM, Recovery, SentPacket},
 };
 
 #[test]
@@ -68,7 +68,7 @@ fn cc_engines_and_telemetry_behave_across_loss_ecn_and_yield() {
   cubic_rec.on_ack(
     t1,
     SPACE_DATA,
-    &[hio_quic_core::frame::AckRange {
+    &[AckRange {
       smallest: 0,
       largest: 0,
     }],
@@ -81,7 +81,7 @@ fn cc_engines_and_telemetry_behave_across_loss_ecn_and_yield() {
   assert!(tel.cwnd_avail >= 12_000);
 
   // 2. WanHighspeed decouples isolated 1% random loss from queue buildup and responds gently to ECN.
-  let mut hs = hio_quic_core::recovery::CcEngine::new(CcMode::WanHighspeed, t0);
+  let mut hs = CcEngine::new(CcMode::WanHighspeed, t0);
   let rtt = Duration::from_millis(40);
   let mut now = t0;
   for i in 0..40_u64 {
@@ -100,7 +100,7 @@ fn cc_engines_and_telemetry_behave_across_loss_ecn_and_yield() {
   assert!(hs.cwnd() <= cwnd_before_ecn);
 
   // 3. BulkSmooth yields window when queueing delay rises above target (10 ms).
-  let mut smooth = hio_quic_core::recovery::CcEngine::new(CcMode::BulkSmooth, t0);
+  let mut smooth = CcEngine::new(CcMode::BulkSmooth, t0);
   let mut sim_t = t0;
   for _ in 0..10 {
     smooth.on_sent(sim_t, 1200, false);

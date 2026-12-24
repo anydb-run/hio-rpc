@@ -13,22 +13,23 @@ use std::{
   time::{Duration, Instant},
 };
 
+pub use core_state::{
+  AckSample, CcConfig, CcPhase, CoreState, HighspeedTuning, LossSample, MSS_BYTE,
+};
+pub use cubic::{INIT_CWND, IntraDcCubic, MAX_DATAGRAM, Pacer};
+pub use highspeed::WanHighspeed;
 use ihash::HashMap;
+pub use rate::{
+  AckedPktRate, DeliveryRateEstimator, MinMax, MinMaxSample, PktRateState, RateSample,
+  byte_per_sec, micro, mul_div, mul_div_ns, mul_div_ppm,
+};
+pub use smooth::BulkSmooth;
+pub use spi::{CcEngine, CcMode, CongestionSpi, PathTelemetry};
 
 use crate::{
   frame::{AckRange, Frame},
   packet::{SPACE_CNT, SPACE_DATA},
 };
-
-pub use core_state::{AckSample, CcConfig, CcPhase, CoreState, HighspeedTuning, LossSample, MSS_BYTE};
-pub use cubic::{INIT_CWND, IntraDcCubic, MAX_DATAGRAM, Pacer};
-pub use highspeed::WanHighspeed;
-pub use rate::{
-  AckedPktRate, DeliveryRateEstimator, MinMax, MinMaxSample, PktRateState, RateSample, byte_per_sec,
-  micro, mul_div, mul_div_ns, mul_div_ppm,
-};
-pub use smooth::BulkSmooth;
-pub use spi::{CcEngine, CcMode, CongestionSpi, PathTelemetry};
 
 /// Packet threshold after which a missing packet is declared lost.
 pub const PACKET_THRESHOLD: u64 = 3;
@@ -51,6 +52,8 @@ pub struct SentPacket {
   pub frame_li: Vec<Frame>,
 }
 
+type PktRateMeta = (u32, PktRateState);
+
 /// Per-space sent-packet bookkeeping.
 #[derive(Default)]
 pub struct LossSpace {
@@ -65,7 +68,7 @@ pub struct LossSpace {
   /// Reused packet-number buffer for removals.
   removed: Vec<u64>,
   /// Per-packet delivery rate snapshots keyed by packet number.
-  rate_meta: HashMap<u64, (u32, PktRateState)>,
+  rate_meta: HashMap<u64, PktRateMeta>,
 }
 
 impl LossSpace {
@@ -91,7 +94,7 @@ impl LossSpace {
   }
 
   #[inline]
-  fn on_sent(&mut self, pkt: &SentPacket, rate: Option<(u32, PktRateState)>) {
+  fn on_sent(&mut self, pkt: &SentPacket, rate: Option<PktRateMeta>) {
     if pkt.ack_eliciting {
       self.latest = Some((pkt.time, pkt.pn));
     }
@@ -100,7 +103,7 @@ impl LossSpace {
     }
   }
 
-  fn remove(&mut self, pn: u64) -> Option<(SentPacket, Option<(u32, PktRateState)>)> {
+  fn remove(&mut self, pn: u64) -> Option<(SentPacket, Option<PktRateMeta>)> {
     let pkt = self.sent.remove(&pn)?;
     let rate = self.rate_meta.remove(&pn);
     if self.latest.is_some_and(|(_, latest)| latest == pn) {

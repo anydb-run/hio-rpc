@@ -3,7 +3,9 @@
 use std::time::{Duration, Instant};
 
 use super::{
-  core_state::{AckSample, CcConfig, CcPhase, CoreState, ECN_BETA_PPM, LossSample, MSS_BYTE, UNSET_US},
+  core_state::{
+    AckSample, CcConfig, CcPhase, CoreState, ECN_BETA_PPM, LossSample, MSS_BYTE, UNSET_US,
+  },
   rate::{RateSample, byte_per_sec, micro, mul_div, mul_div_ppm},
   spi::CongestionSpi,
 };
@@ -307,9 +309,7 @@ impl BulkSmooth {
         self.probe_until_us = UNSET_US;
         self.prior_cwnd = 0;
         self.core.state = CcPhase::CongestionAvoidance;
-        self
-          .core
-          .pace_from_cwnd(self.core.cfg.pacing_gain_ppm);
+        self.core.pace_from_cwnd(self.core.cfg.pacing_gain_ppm);
         self.slowdown_stamp_us = now_us;
         return false;
       }
@@ -324,9 +324,7 @@ impl BulkSmooth {
         self.core.cwnd = floor;
         self.core.state = CcPhase::ProbeRtt;
         self.probe_until_us = now_us.saturating_add(PROBE_SPAN_US);
-        self
-          .core
-          .pace_from_cwnd(self.core.cfg.pacing_gain_ppm);
+        self.core.pace_from_cwnd(self.core.cfg.pacing_gain_ppm);
         return true;
       }
     }

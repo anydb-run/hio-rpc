@@ -7,6 +7,7 @@
 )]
 use std::sync::Arc;
 
+use hio_quic_core::recovery::CcMode;
 use rustls::{ClientConfig, ServerConfig};
 
 use crate::{
@@ -70,6 +71,8 @@ pub struct EndpointCfg {
   pub max_conn: usize,
   /// Whether an unknown destination connection ID earns a stateless reset.
   pub stateless_reset: bool,
+  /// Congestion control strategy for connections on this endpoint.
+  pub cc_mode: CcMode,
 }
 
 impl Default for EndpointCfg {
@@ -88,6 +91,7 @@ impl Default for EndpointCfg {
       handshake_ms: DEFAULT_HANDSHAKE_MS,
       max_conn: MAX_CONN,
       stateless_reset: true,
+      cc_mode: CcMode::IntraDcCubic,
     }
   }
 }
@@ -141,6 +145,13 @@ impl EndpointCfg {
   #[inline]
   pub fn with_max_conn(mut self, cnt: usize) -> Self {
     self.max_conn = cnt;
+    self
+  }
+
+  /// Overrides the congestion control mode used by connections on this endpoint.
+  #[inline]
+  pub fn with_cc_mode(mut self, cc_mode: CcMode) -> Self {
+    self.cc_mode = cc_mode;
     self
   }
 

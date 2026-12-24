@@ -3,7 +3,9 @@
 use std::time::{Duration, Instant};
 
 use super::{
-  core_state::{AckSample, CcConfig, CcPhase, CoreState, ECN_BETA_PPM, LossSample, MSS_BYTE, UNSET_US},
+  core_state::{
+    AckSample, CcConfig, CcPhase, CoreState, ECN_BETA_PPM, LossSample, MSS_BYTE, UNSET_US,
+  },
   rate::{MinMax, RateSample, byte_per_sec, micro, mul_div, mul_div_ppm},
   spi::CongestionSpi,
 };

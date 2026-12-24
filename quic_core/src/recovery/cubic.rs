@@ -220,7 +220,11 @@ impl IntraDcCubic {
           sample.acked_byte
         };
         self.core.cwnd = self.core.cwnd.saturating_add(grow);
-        if self.delivered.saturating_sub(self.hystart.round_start_delivered) >= self.core.cwnd {
+        if self
+          .delivered
+          .saturating_sub(self.hystart.round_start_delivered)
+          >= self.core.cwnd
+        {
           self.hystart.reset_round(self.delivered);
         }
       }
@@ -233,12 +237,14 @@ impl IntraDcCubic {
       if epoch.k == 0.0 && epoch.w_max > cwnd_seg {
         epoch.k = ((epoch.w_max - cwnd_seg) / CUBIC_C).cbrt();
       }
-      let t = sample.sent_at.saturating_duration_since(start).as_secs_f64();
+      let t = sample
+        .sent_at
+        .saturating_duration_since(start)
+        .as_secs_f64();
       let target_seg = epoch.w_max + CUBIC_C * (t - epoch.k).powi(3);
       let target = target_seg * mss;
       let inc = if target > self.core.cwnd as f64 {
-        ((target - self.core.cwnd as f64) * sample.acked_byte as f64 / self.core.cwnd as f64)
-          as u64
+        ((target - self.core.cwnd as f64) * sample.acked_byte as f64 / self.core.cwnd as f64) as u64
       } else {
         (sample.acked_byte * self.core.max_datagram) / self.core.cwnd.max(self.core.max_datagram)
       };

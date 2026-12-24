@@ -18,6 +18,7 @@ use hio_quic_core::{
   error::{Error, Result},
   frame::{Dir, Frame},
   packet::{self, PacketKind, PacketMeta, SPACE_DATA, decode_pn},
+  recovery::PathTelemetry,
 };
 use hio_trait::UdpDriver;
 use hio_udp::{BATCH_CAP, UdpRecvBatch, UdpSock};
@@ -679,6 +680,12 @@ impl<D: UdpDriver + 'static> PlainConn<D> {
   #[must_use]
   pub fn is_closing_or_closed(&self) -> bool {
     self.conn.borrow().is_closing_or_closed()
+  }
+
+  /// Returns a zero-overhead read-only congestion and RTT telemetry snapshot.
+  #[must_use]
+  pub fn telemetry(&self) -> PathTelemetry {
+    self.conn.borrow().recovery.telemetry()
   }
 
   /// Returns this side's local destination connection ID.

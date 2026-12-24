@@ -15,7 +15,7 @@ use hio_quic_core::{
   error::Error,
   frame::{Dir, Frame},
   packet::{SPACE_CNT, SPACE_DATA},
-  recovery::Recovery,
+  recovery::{CcMode, Recovery},
   stream::{RecvSide, SendSide},
   transport::{MAX_STREAM_CNT, TransportParam},
 };
@@ -77,6 +77,8 @@ pub struct PlainCfg {
   pub max_ack_delay: Duration,
   /// Drain window kept after sending `CONNECTION_CLOSE`.
   pub close_drain: Duration,
+  /// Congestion control strategy for connections on this endpoint.
+  pub cc_mode: CcMode,
 }
 
 impl PlainCfg {
@@ -93,6 +95,7 @@ impl PlainCfg {
       max_streams_bidi: DEFAULT_MAX_STREAMS_BIDI,
       max_ack_delay: DEFAULT_MAX_ACK_DELAY,
       close_drain: DEFAULT_CLOSE_DRAIN,
+      cc_mode: CcMode::IntraDcCubic,
     }
   }
 
@@ -147,6 +150,12 @@ impl PlainCfg {
   /// Sets the close drain duration after sending `CONNECTION_CLOSE`.
   pub fn with_close_drain(mut self, close_drain: Duration) -> Self {
     self.close_drain = close_drain;
+    self
+  }
+
+  /// Sets the congestion control mode for connections on this endpoint.
+  pub fn with_cc_mode(mut self, cc_mode: CcMode) -> Self {
+    self.cc_mode = cc_mode;
     self
   }
 
@@ -363,7 +372,7 @@ impl ConnState {
     cfg: PlainCfg,
     now: Instant,
   ) -> Self {
-    let mut recovery = Recovery::new(now, cfg.max_ack_delay);
+    let mut recovery = Recovery::new_with_mode(now, cfg.max_ack_delay, cfg.cc_mode);
     recovery.set_max_datagram((cfg.max_udp as u64).max(1200));
     let defaults = TransportParam::default();
     Self {
