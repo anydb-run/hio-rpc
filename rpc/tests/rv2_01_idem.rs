@@ -2,13 +2,38 @@
 //! waiter slot reclamation on cancellation).
 
 use std::{
+  alloc::{GlobalAlloc, Layout, System},
+  cell::Cell,
   future::Future,
   pin::pin,
   task::{Context, Poll, Waker},
   time::{Duration, Instant},
 };
 
-use hio_rpc::{IdemBegin, IdemOutcome, IdemTable};
+use hio_rpc::{IdemBegin, IdemOutcome, IdemState, IdemTable};
+
+struct TrackingAlloc;
+
+thread_local! {
+  static ALLOC_CNT: Cell<u64> = const { Cell::new(0) };
+}
+
+// SAFETY: Delegates all allocation and deallocation operations directly to `System`.
+unsafe impl GlobalAlloc for TrackingAlloc {
+  unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+    ALLOC_CNT.with(|c| c.set(c.get().saturating_add(1)));
+    // SAFETY: Caller upholds `GlobalAlloc::alloc` layout contract.
+    unsafe { System.alloc(layout) }
+  }
+
+  unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+    // SAFETY: Caller upholds `GlobalAlloc::dealloc` pointer and layout contract.
+    unsafe { System.dealloc(ptr, layout) }
+  }
+}
+
+#[global_allocator]
+static GLOBAL: TrackingAlloc = TrackingAlloc;
 
 #[test]
 fn hard_capacity_rejects_new_keys_when_all_slots_in_flight() {
@@ -184,4 +209,85 @@ fn waiter_across_commit_evict_and_reacquire_resolves_original_outcome() {
 
   assert_eq!(fut_b.as_mut().poll(&mut cx), Poll::Ready(Some(expected)));
   drop(guard_c);
+}
+
+#[test]
+fn commit_without_waiter_skips_payload_clone_and_preserves_cached_outcome() {
+  let table = IdemTable::new(16, Duration::from_secs(60));
+  let guard = match table.begin(100) {
+    IdemBegin::Execute(g) => g,
+    _ => panic!("expected Execute"),
+  };
+  let payload = vec![0x5a_u8; 4096];
+
+  // Even after a transient waiter was constructed and dropped before commit,
+  // strong_count returns to 2 so commit performs 0 heap allocations.
+  let dropped_waiter = match table.begin(100) {
+    IdemBegin::InFlight(w) => w,
+    _ => panic!("expected InFlight"),
+  };
+  drop(dropped_waiter);
+
+  ALLOC_CNT.with(|c| c.set(0));
+  guard.commit(IdemOutcome::Ok(payload));
+  let commit_allocs = ALLOC_CNT.with(Cell::get);
+  assert_eq!(
+    commit_allocs, 0,
+    "commit without waiters must not clone payload"
+  );
+
+  assert_eq!(
+    table.query(100),
+    Some(IdemState::Done(IdemOutcome::Ok(vec![0x5a_u8; 4096])))
+  );
+}
+
+#[test]
+fn commit_with_multiple_concurrent_waiters_wakes_all_with_exact_payload() {
+  let table = IdemTable::new(16, Duration::from_secs(60));
+  let guard = match table.begin(200) {
+    IdemBegin::Execute(g) => g,
+    _ => panic!("expected Execute"),
+  };
+  let w1 = match table.begin(200) {
+    IdemBegin::InFlight(w) => w,
+    _ => panic!("expected InFlight w1"),
+  };
+  let w2 = match table.begin(200) {
+    IdemBegin::InFlight(w) => w,
+    _ => panic!("expected InFlight w2"),
+  };
+  let w3 = match table.begin(200) {
+    IdemBegin::InFlight(w) => w,
+    _ => panic!("expected InFlight w3"),
+  };
+  let w_drop = match table.begin(200) {
+    IdemBegin::InFlight(w) => w,
+    _ => panic!("expected InFlight w_drop"),
+  };
+
+  let waker = Waker::noop();
+  let mut cx = Context::from_waker(waker);
+  let mut f1 = pin!(w1.wait());
+  let mut f2 = pin!(w2.wait());
+  let mut f3 = pin!(w3.wait());
+  assert!(matches!(f1.as_mut().poll(&mut cx), Poll::Pending));
+  assert!(matches!(f2.as_mut().poll(&mut cx), Poll::Pending));
+  assert!(matches!(f3.as_mut().poll(&mut cx), Poll::Pending));
+  {
+    let mut f_drop = pin!(w_drop.wait());
+    assert!(matches!(f_drop.as_mut().poll(&mut cx), Poll::Pending));
+  }
+
+  let expected = IdemOutcome::Ok(vec![0x33_u8; 1024]);
+  guard.commit(expected.clone());
+  assert_eq!(
+    f1.as_mut().poll(&mut cx),
+    Poll::Ready(Some(expected.clone()))
+  );
+  assert_eq!(
+    f2.as_mut().poll(&mut cx),
+    Poll::Ready(Some(expected.clone()))
+  );
+  assert_eq!(f3.as_mut().poll(&mut cx), Poll::Ready(Some(expected)));
 }

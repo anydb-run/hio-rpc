@@ -194,7 +194,7 @@ fn gro_segment_split_exact_reconstruction() {
   }
 
   // Exact multiple.
-  let split = split_gro_segments(&coalesced, seg_len as u16);
+  let split: Vec<&[u8]> = split_gro_segments(&coalesced, seg_len as u16).collect();
   assert_eq!(split.len(), raw_segs.len());
   for (got, exp) in split.iter().zip(&raw_segs) {
     assert_eq!(*got, exp.as_slice());
@@ -203,20 +203,16 @@ fn gro_segment_split_exact_reconstruction() {
   // Trailing short segment.
   let mut with_tail = coalesced.clone();
   with_tail.extend_from_slice(&[0xaa; 17]);
-  let split_tail = split_gro_segments(&with_tail, seg_len as u16);
+  let split_tail: Vec<&[u8]> = split_gro_segments(&with_tail, seg_len as u16).collect();
   assert_eq!(split_tail.len(), raw_segs.len() + 1);
   assert_eq!(split_tail.last().copied(), Some(&[0xaa; 17][..]));
 
   // Zero or oversized `gso_seg` leaves payload intact.
-  assert_eq!(
-    split_gro_segments(&coalesced, 0),
-    vec![coalesced.as_slice()]
-  );
-  assert_eq!(
-    split_gro_segments(&coalesced, u16::MAX),
-    vec![coalesced.as_slice()]
-  );
-  assert!(split_gro_segments(&[], 64).is_empty());
+  let intact_zero: Vec<&[u8]> = split_gro_segments(&coalesced, 0).collect();
+  assert_eq!(intact_zero, vec![coalesced.as_slice()]);
+  let intact_max: Vec<&[u8]> = split_gro_segments(&coalesced, u16::MAX).collect();
+  assert_eq!(intact_max, vec![coalesced.as_slice()]);
+  assert_eq!(split_gro_segments(&[], 64).count(), 0);
 }
 
 #[test]

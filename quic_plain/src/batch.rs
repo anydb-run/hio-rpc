@@ -1,12 +1,12 @@
 //! Batched UDP send/receive helpers, GSO/GRO offload, packet buffer recycling,
 //! and explicit runtime capability/telemetry reporting for `hio_quic_plain`.
 
-use std::{collections::VecDeque, net::SocketAddr, time::Duration};
+use std::{collections::VecDeque, net::SocketAddr, slice::Chunks, time::Duration};
 
 use hio_buf::SizeClass;
 use hio_exec::timeout;
-use hio_trait::{ReactorKind, UdpDriver};
-use hio_udp::{BATCH_CAP, SegSize, UdpSendBatch, UdpSock};
+use hio_trait::{ErrorKind, IoSliceRaw, IoVecBuf, ReactorKind, UdpBatch, UdpDriver};
+use hio_udp::{BATCH_CAP, SegSize, UdpError, UdpSock};
 
 /// Maximum number of recycled datagram buffers kept per endpoint.
 pub(crate) const POOL_CAP: usize = BATCH_CAP * 4;
@@ -63,6 +63,10 @@ pub struct EndpointStats {
   pub pool_misses: u64,
   /// Number of async batched sends aborted by timeout.
   pub send_timeouts: u64,
+  /// Number of permanent datagram send failures observed.
+  pub tx_send_errs: u64,
+  /// Number of outbound datagrams dropped after permanent failures or send timeouts.
+  pub tx_dropped_pkts: u64,
   /// Cumulative per-connection timer/transmit visits by the transmit loop.
   pub tx_conn_polls: u64,
 }
@@ -98,6 +102,8 @@ impl EndpointStats {
     self.pool_hits = src.pool_hits;
     self.pool_misses = src.pool_misses;
     self.send_timeouts = src.send_timeouts;
+    self.tx_send_errs = src.tx_send_errs;
+    self.tx_dropped_pkts = src.tx_dropped_pkts;
   }
 }
 
@@ -171,19 +177,111 @@ pub(crate) fn recv_batch_class(max_udp: usize) -> SizeClass {
   SizeClass::for_size(max_udp.max(1)).unwrap_or(SizeClass::K16)
 }
 
-/// Splits a GRO-coalesced datagram payload into individual segments.
+/// Splits a GRO-coalesced datagram payload into zero-allocation segment slices.
 ///
-/// When `gso_seg` is zero or at least `data.len()`, yields `data` unchanged.
-pub fn split_gro_segments(data: &[u8], gso_seg: u16) -> Vec<&[u8]> {
+/// When `gso_seg` is zero or at least `data.len()`, yields `data` unchanged (or
+/// an empty iterator when `data` is empty).
+pub fn split_gro_segments(data: &[u8], gso_seg: u16) -> Chunks<'_, u8> {
   let seg = usize::from(gso_seg);
-  if seg == 0 || seg >= data.len() {
-    return if data.is_empty() {
-      Vec::new()
-    } else {
-      vec![data]
-    };
+  let width = if seg == 0 || seg >= data.len() {
+    data.len().max(1)
+  } else {
+    seg
+  };
+  data.chunks(width)
+}
+
+#[inline]
+fn is_transient_send_err(err: &UdpError) -> bool {
+  matches!(
+    err,
+    UdpError::Io(io) if matches!(io.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted)
+  )
+}
+
+struct RecycleSendBatch {
+  buf_li: Vec<Vec<u8>>,
+  addr_li: Vec<SocketAddr>,
+}
+
+impl RecycleSendBatch {
+  fn new(cap: usize) -> Self {
+    let cap = cap.min(BATCH_CAP);
+    Self {
+      buf_li: Vec::with_capacity(cap),
+      addr_li: Vec::with_capacity(cap),
+    }
   }
-  data.chunks(seg).collect()
+
+  #[inline]
+  fn len(&self) -> usize {
+    self.buf_li.len()
+  }
+
+  #[inline]
+  const fn cap(&self) -> usize {
+    BATCH_CAP
+  }
+
+  #[inline]
+  fn push(&mut self, dest: SocketAddr, buf: Vec<u8>) {
+    self.buf_li.push(buf);
+    self.addr_li.push(dest);
+  }
+}
+
+// SAFETY: Every payload buffer in `buf_li` is decomposed via
+// `<Vec<Vec<u8>> as IoVecBuf>::into_raw_vec`, keeping all owner tokens alive in
+// `Raw`, and `addr_li` is paired 1-to-1 up to `cnt`. `from_raw_batch` restores
+// `buf_li` strictly from that un-restored token table.
+unsafe impl UdpBatch for RecycleSendBatch {
+  type Raw = (<Vec<Vec<u8>> as IoVecBuf>::Raw, Vec<SocketAddr>);
+
+  #[inline]
+  fn batch_len(&self) -> usize {
+    self.buf_li.len()
+  }
+
+  #[inline]
+  fn batch_cap(&self) -> usize {
+    BATCH_CAP
+  }
+
+  fn into_raw_batch(
+    self,
+    slice_li: &mut [IoSliceRaw],
+    addr_li: &mut [SocketAddr],
+  ) -> (Self::Raw, usize) {
+    let Self {
+      buf_li,
+      addr_li: queued_addrs,
+    } = self;
+    let cnt = buf_li.len().min(slice_li.len()).min(addr_li.len());
+    let (raw, wrote) = buf_li.into_raw_vec(&mut slice_li[..cnt]);
+    for (slot, addr) in addr_li.iter_mut().take(cnt).zip(&queued_addrs) {
+      *slot = *addr;
+    }
+    ((raw, queued_addrs), wrote)
+  }
+
+  /// # Safety
+  /// Inherits the contract of [`UdpBatch::from_raw_batch`].
+  unsafe fn from_raw_batch(raw: Self::Raw) -> Self {
+    let (raw, addr_li) = raw;
+    // SAFETY: `raw` is an un-restored token table produced by `into_raw_batch`.
+    let buf_li = unsafe { <Vec<Vec<u8>> as IoVecBuf>::from_raw(raw) };
+    Self { buf_li, addr_li }
+  }
+}
+
+fn requeue_front(
+  pending: &mut VecDeque<(SocketAddr, Vec<u8>)>,
+  addrs: Vec<SocketAddr>,
+  bufs: Vec<Vec<u8>>,
+) {
+  for (dest, buf) in addrs.into_iter().zip(bufs).rev() {
+    pending.push_front((dest, buf));
+  }
 }
 
 /// Drains `pending` using GSO coalescing, non-blocking batch send, and timed
@@ -250,40 +348,65 @@ pub(crate) async fn flush_batch<D: UdpDriver>(
           }
         }
       }
-      Some(Err(_)) => {
+      Some(Err(err)) => {
+        if is_transient_send_err(&err) {
+          break;
+        }
+        stats.tx_send_errs = stats.tx_send_errs.saturating_add(1);
         // Drop the failing destination prefix so one unreachable peer cannot
         // starve other connections sharing this endpoint.
+        let mut dropped = 0_u64;
         for _ in 0..addr_cnt {
           if let Some((_, buf)) = pending.pop_front() {
             pool.put(buf);
+            dropped = dropped.saturating_add(1);
           }
         }
+        stats.tx_dropped_pkts = stats.tx_dropped_pkts.saturating_add(dropped);
       }
       None => {
         // Socket buffer full: fall back to a timed async `send_batch`.
-        let mut batch = UdpSendBatch::new();
-        let mut taken = 0_usize;
-        while taken < addr_cnt
-          && let Some((dest, buf)) = pending.pop_front()
-        {
-          if batch.push(buf, dest).is_err() {
+        let mut batch = RecycleSendBatch::new(addr_cnt);
+        while batch.len() < addr_cnt && batch.len() < batch.cap() {
+          let Some((dest, buf)) = pending.pop_front() else {
             break;
-          }
-          taken += 1;
+          };
+          batch.push(dest, buf);
         }
-        if taken == 0 {
+        let batch_cnt = batch.len();
+        if batch_cnt == 0 {
           break;
         }
         stats.tx_fallback_submits = stats.tx_fallback_submits.saturating_add(1);
         match timeout(SEND_TIMEOUT, sock.send_batch(batch)).await {
-          Ok((res, _returned)) => {
-            if let Ok(sent) = res {
-              stats.tx_submits = stats.tx_submits.saturating_add(1);
-              stats.tx_datagrams = stats.tx_datagrams.saturating_add(sent as u64);
+          Ok((Ok(sent), mut returned)) => {
+            let sent = sent.min(returned.len());
+            stats.tx_submits = stats.tx_submits.saturating_add(1);
+            stats.tx_datagrams = stats.tx_datagrams.saturating_add(sent as u64);
+            let tail_addrs = returned.addr_li.split_off(sent);
+            let tail_bufs = returned.buf_li.split_off(sent);
+            for buf in returned.buf_li {
+              pool.put(buf);
+            }
+            if !tail_bufs.is_empty() {
+              requeue_front(pending, tail_addrs, tail_bufs);
+              break;
+            }
+          }
+          Ok((Err(err), returned)) => {
+            if is_transient_send_err(&err) {
+              requeue_front(pending, returned.addr_li, returned.buf_li);
+              break;
+            }
+            stats.tx_send_errs = stats.tx_send_errs.saturating_add(1);
+            stats.tx_dropped_pkts = stats.tx_dropped_pkts.saturating_add(returned.len() as u64);
+            for buf in returned.buf_li {
+              pool.put(buf);
             }
           }
           Err(_) => {
             stats.send_timeouts = stats.send_timeouts.saturating_add(1);
+            stats.tx_dropped_pkts = stats.tx_dropped_pkts.saturating_add(batch_cnt as u64);
             break;
           }
         }

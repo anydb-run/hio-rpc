@@ -194,7 +194,12 @@ impl IdemGuard {
   pub fn commit(mut self, outcome: IdemOutcome) {
     self.committed = true;
     let now = Instant::now();
-    *self.attempt.outcome.borrow_mut() = Some(Some(outcome.clone()));
+    // Attempt holds 2 strong refs initially (`EntryState::InFlight` + `self.attempt`);
+    // >2 means at least one `IdemWait` currently shares this attempt.
+    let has_waiter = Rc::strong_count(&self.attempt) > 2;
+    if has_waiter {
+      *self.attempt.outcome.borrow_mut() = Some(Some(outcome.clone()));
+    }
     {
       let mut inner = self.inner.borrow_mut();
       let exp = now + inner.ttl;
@@ -207,7 +212,9 @@ impl IdemGuard {
         inner.push_done_tail(idx);
       }
     }
-    self.attempt.notify.notify_waiter_li();
+    if has_waiter {
+      self.attempt.notify.notify_waiter_li();
+    }
   }
 }
 
@@ -222,8 +229,10 @@ impl Drop for IdemGuard {
         let _ = inner.slab.remove(idx);
       }
     }
-    *self.attempt.outcome.borrow_mut() = Some(None);
-    self.attempt.notify.notify_waiter_li();
+    if Rc::strong_count(&self.attempt) > 1 {
+      *self.attempt.outcome.borrow_mut() = Some(None);
+      self.attempt.notify.notify_waiter_li();
+    }
   }
 }
 

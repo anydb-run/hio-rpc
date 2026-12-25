@@ -587,6 +587,10 @@ impl<D: UdpDriver + 'static> PlainEndpoint<D> {
           yield_now().await;
           continue;
         }
+        if !out.is_empty() {
+          let _ = select(tx_inner.wait_tx_dirty(), sleep(Duration::from_millis(1))).await;
+          continue;
+        }
         if tx_inner.tx_dirty.replace(false) {
           if sent_any {
             yield_now().await;
