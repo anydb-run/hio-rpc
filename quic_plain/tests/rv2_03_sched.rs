@@ -183,3 +183,79 @@ fn canceled_notify_waiters_10000_times_clean_zero_leaks() {
     srv_task.await.expect("srv task");
   });
 }
+
+#[test]
+fn rv12_01_and_rv12_05_idle_zero_poll_and_event_driven_close() {
+  let (driver, _wake) = PlatDriver::new(&DriverCfg::new()).expect("driver");
+  let core = NetCore::new(driver.clone());
+  Executor::new(driver).block_on(async move {
+    let mut cfg = PlainCfg::new(DcidRoute::new(0, 0));
+    cfg.idle_timeout = Duration::from_secs(60);
+    let bind: SocketAddr = (IpAddr::V4(Ipv4Addr::LOCALHOST), 0).into();
+    let srv = Rc::new(PlainEndpoint::bind(core.clone(), bind, cfg).expect("bind srv"));
+    let cli = Rc::new(PlainEndpoint::bind(core, bind, cfg).expect("bind cli"));
+    let srv_addr = srv.local_addr().expect("srv addr");
+
+    let (srv_conn, cli_conn) =
+      hio_exec::join(async { srv.accept().await.expect("accept") }, async {
+        cli.connect(srv_addr).await.expect("connect")
+      })
+      .await;
+
+    // Wait for initial handshake ACKs to settle, then verify zero idle polling over 160ms (> 3x 50ms).
+    sleep(Duration::from_millis(50)).await;
+    let srv_before = srv.stats();
+    let cli_before = cli.stats();
+    sleep(Duration::from_millis(160)).await;
+    let srv_after = srv.stats();
+    let cli_after = cli.stats();
+
+    assert_eq!(
+      srv_after.tx_conn_polls - srv_before.tx_conn_polls,
+      0,
+      "idle PlainEndpoint must not poll connections"
+    );
+    assert_eq!(
+      cli_after.tx_conn_polls - cli_before.tx_conn_polls,
+      0,
+      "idle client PlainEndpoint must not poll connections"
+    );
+    assert_eq!(
+      srv_after.rx_batches - srv_before.rx_batches,
+      0,
+      "idle PlainEndpoint must not wake recv_batch"
+    );
+    assert_eq!(
+      cli_after.rx_batches - cli_before.rx_batches,
+      0,
+      "idle client PlainEndpoint must not wake recv_batch"
+    );
+
+    // Event-driven close wakes immediately once close_sent completes.
+    let close_t0 = Instant::now();
+    timeout(Duration::from_millis(50), cli_conn.close())
+      .await
+      .expect("event-driven close must complete well under 50ms");
+    assert!(
+      close_t0.elapsed() < Duration::from_millis(20),
+      "close notification woke slowly: {:?}",
+      close_t0.elapsed()
+    );
+    assert!(
+      timeout(Duration::from_millis(200), srv_conn.accept_bidi())
+        .await
+        .expect("peer close propagation timed out")
+        .is_err(),
+      "peer accept_bidi must fail after close"
+    );
+
+    // Deadline branch: dropping endpoint stops tx_task, so close() exits at the 5ms cap cleanly.
+    drop(cli);
+    drop(srv);
+    let stalled_t0 = Instant::now();
+    timeout(Duration::from_millis(100), srv_conn.close())
+      .await
+      .expect("stalled close must honor 5ms cap without spinning");
+    assert!(stalled_t0.elapsed() < Duration::from_millis(50));
+  });
+}

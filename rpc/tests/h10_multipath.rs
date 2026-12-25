@@ -19,9 +19,9 @@ use hio_quic_plain::{
   CcMode, DcidRoute, PlainCfg, PlainConn, PlainEndpoint, PlainEndpointSet, PlainMode, PlainStream,
 };
 use hio_rpc::{
-  CallCtx, CallOpts, CallPlan, EcfBlestPathSelector, MAX_PATHS, MsgKind, MultiPathCfg,
-  MultiPathRpcClient, NetClass, PathMeta, Plane, PlaneMask, RpcFrame, RpcHandler, RpcResult,
-  RpcSetServer, SchedMode, write_frame,
+  CallCtx, CallOpts, CallPlan, ERR_OVERLOADED, EcfBlestPathSelector, MAX_PATHS, MsgKind,
+  MultiPathCfg, MultiPathRpcClient, NetClass, PathMeta, Plane, PlaneMask, RpcFrame, RpcHandler,
+  RpcResult, RpcSetServer, SchedMode, send_err, write_frame,
 };
 use hio_trait::{DriverCfg, UdpDriver};
 use hio_udp::UdpSock;
@@ -412,5 +412,241 @@ fn multipath_lowest_rtt_failover_bandwidth_weighted_and_hedged() {
     conn_slow.close().await;
     conn_v6.close().await;
     srv.begin_drain();
+  });
+}
+
+#[derive(Clone)]
+struct CountedHandler {
+  hits: Rc<Cell<u32>>,
+  fail_overloaded: bool,
+  delay: Duration,
+}
+
+impl<D: UdpDriver + 'static> RpcHandler<D> for CountedHandler {
+  async fn handle(
+    &self,
+    _ctx: CallCtx,
+    first: RpcFrame,
+    mut stream: PlainStream<D>,
+  ) -> RpcResult<()> {
+    self.hits.set(self.hits.get() + 1);
+    if !self.delay.is_zero() {
+      sleep(self.delay).await;
+    }
+    if self.fail_overloaded {
+      return send_err(
+        &mut stream,
+        first.service_id,
+        first.method_id,
+        ERR_OVERLOADED,
+        "transient overload",
+      )
+      .await;
+    }
+    write_frame(
+      &mut stream,
+      &RpcFrame::new(
+        MsgKind::RespOk,
+        first.service_id,
+        first.method_id,
+        first.payload,
+      ),
+      true,
+    )
+    .await
+  }
+}
+
+type SpawnedServer = (
+  Rc<RpcSetServer<PlatDriver>>,
+  SocketAddr,
+  hio_exec::JoinHandle<()>,
+);
+
+fn spawn_counted_server(
+  hits: Rc<Cell<u32>>,
+  fail_overloaded: bool,
+  delay: Duration,
+) -> SpawnedServer {
+  let set = PlainEndpointSet::bind_all(
+    current_net_core(),
+    &[v4_loopback()],
+    PlainCfg::new(DcidRoute::new(0, 0)).with_mode(PlainMode::Crc32c),
+  )
+  .unwrap();
+  let addr = set.local_addr_li().unwrap()[0];
+  let srv = Rc::new(RpcSetServer::new(set));
+  let srv_ref = Rc::clone(&srv);
+  let task = spawn_local(async move {
+    let _ = srv_ref
+      .serve(CountedHandler {
+        hits,
+        fail_overloaded,
+        delay,
+      })
+      .await;
+  });
+  (srv, addr, task)
+}
+
+#[test]
+fn rv12_02_hedged_failure_preserves_tried_mask_across_fallback() {
+  run(async {
+    // Subcase A: primary p0 fails before hedge_delay with fail_threshold=2 (stays non-CircuitOpen);
+    // fallback unary_with_plan must skip p0 instead of retrying it before p1/p2.
+    let h0 = Rc::new(Cell::new(0_u32));
+    let h1 = Rc::new(Cell::new(0_u32));
+    let h2 = Rc::new(Cell::new(0_u32));
+    let (srv0, addr0, _t0) = spawn_counted_server(Rc::clone(&h0), true, Duration::ZERO);
+    let (srv1, addr1, _t1) = spawn_counted_server(Rc::clone(&h1), true, Duration::ZERO);
+    let (srv2, addr2, _t2) = spawn_counted_server(Rc::clone(&h2), false, Duration::ZERO);
+
+    let proxy1 = spawn_udp_proxy(addr1, Duration::from_millis(15));
+    let proxy2 = spawn_udp_proxy(addr2, Duration::from_millis(40));
+
+    let cli_ep = PlainEndpoint::bind(
+      current_net_core(),
+      v4_loopback(),
+      PlainCfg::new(DcidRoute::new(0, 1)).with_mode(PlainMode::Crc32c),
+    )
+    .unwrap();
+    let conn0 = cli_ep.connect(addr0).await.unwrap();
+    let conn1 = cli_ep.connect(proxy1.front_addr).await.unwrap();
+    let conn2 = cli_ep.connect(proxy2.front_addr).await.unwrap();
+
+    let cfg_a = MultiPathCfg {
+      fail_threshold: 2,
+      hedge_delay: Duration::from_millis(50),
+      ..MultiPathCfg::default()
+    };
+    let mp_a = MultiPathRpcClient::new(cfg_a, EcfBlestPathSelector::new());
+    mp_a
+      .add_path(
+        PathMeta::new(addr0)
+          .with_planes(PlaneMask::DATA)
+          .with_nic_group(1),
+        conn0.clone(),
+      )
+      .unwrap();
+    mp_a
+      .add_path(
+        PathMeta::new(proxy1.front_addr)
+          .with_planes(PlaneMask::DATA)
+          .with_nic_group(2),
+        conn1.clone(),
+      )
+      .unwrap();
+    mp_a
+      .add_path(
+        PathMeta::new(proxy2.front_addr)
+          .with_planes(PlaneMask::DATA)
+          .with_nic_group(2),
+        conn2.clone(),
+      )
+      .unwrap();
+
+    let resp_a: EchoReq = mp_a
+      .unary_with_plan(
+        CallPlan::new(Plane::Data).with_mode(SchedMode::Hedged),
+        SVC,
+        M_ECHO,
+        &EchoReq {
+          seq: 42,
+          data: vec![7_u8; 32],
+        },
+        CallOpts::default().with_timeout(Duration::from_secs(2)),
+      )
+      .await
+      .unwrap();
+    assert_eq!(resp_a.seq, 42);
+    assert_eq!(h0.get(), 1, "primary p0 must not be retried by fallback");
+    assert_eq!(h1.get(), 1);
+    assert_eq!(h2.get(), 1);
+
+    conn0.close().await;
+    conn1.close().await;
+    conn2.close().await;
+    srv0.begin_drain();
+    srv1.begin_drain();
+    srv2.begin_drain();
+
+    // Subcase B: hedged timer fires and BOTH primary p0 and hedge p1 fail (still < fail_threshold=2);
+    // fallback must skip both p0 and p1 immediately and execute on p2.
+    let b0 = Rc::new(Cell::new(0_u32));
+    let b1 = Rc::new(Cell::new(0_u32));
+    let b2 = Rc::new(Cell::new(0_u32));
+    let (bsrv0, baddr0, _bt0) =
+      spawn_counted_server(Rc::clone(&b0), true, Duration::from_millis(20));
+    let (bsrv1, baddr1, _bt1) = spawn_counted_server(Rc::clone(&b1), true, Duration::ZERO);
+    let (bsrv2, baddr2, _bt2) = spawn_counted_server(Rc::clone(&b2), false, Duration::ZERO);
+
+    let bproxy1 = spawn_udp_proxy(baddr1, Duration::from_millis(12));
+    let bproxy2 = spawn_udp_proxy(baddr2, Duration::from_millis(40));
+
+    let cli_ep_b = PlainEndpoint::bind(
+      current_net_core(),
+      v4_loopback(),
+      PlainCfg::new(DcidRoute::new(0, 2)).with_mode(PlainMode::Crc32c),
+    )
+    .unwrap();
+    let bc0 = cli_ep_b.connect(baddr0).await.unwrap();
+    let bc1 = cli_ep_b.connect(bproxy1.front_addr).await.unwrap();
+    let bc2 = cli_ep_b.connect(bproxy2.front_addr).await.unwrap();
+
+    let cfg_b = MultiPathCfg {
+      fail_threshold: 2,
+      hedge_delay: Duration::from_millis(2),
+      ..MultiPathCfg::default()
+    };
+    let mp_b = MultiPathRpcClient::new(cfg_b, EcfBlestPathSelector::new());
+    mp_b
+      .add_path(
+        PathMeta::new(baddr0)
+          .with_planes(PlaneMask::DATA)
+          .with_nic_group(1),
+        bc0.clone(),
+      )
+      .unwrap();
+    mp_b
+      .add_path(
+        PathMeta::new(bproxy1.front_addr)
+          .with_planes(PlaneMask::DATA)
+          .with_nic_group(2),
+        bc1.clone(),
+      )
+      .unwrap();
+    mp_b
+      .add_path(
+        PathMeta::new(bproxy2.front_addr)
+          .with_planes(PlaneMask::DATA)
+          .with_nic_group(2),
+        bc2.clone(),
+      )
+      .unwrap();
+
+    let resp_b: EchoReq = mp_b
+      .unary_with_plan(
+        CallPlan::new(Plane::Data).with_mode(SchedMode::Hedged),
+        SVC,
+        M_ECHO,
+        &EchoReq {
+          seq: 43,
+          data: vec![9_u8; 32],
+        },
+        CallOpts::default().with_timeout(Duration::from_secs(2)),
+      )
+      .await
+      .unwrap();
+    assert_eq!(resp_b.seq, 43);
+    assert_eq!(b0.get(), 1, "hedged primary p0 must not be retried");
+    assert_eq!(b1.get(), 1, "hedged secondary p1 must not be retried");
+    assert_eq!(b2.get(), 1);
+
+    bc0.close().await;
+    bc1.close().await;
+    bc2.close().await;
+    bsrv0.begin_drain();
+    bsrv1.begin_drain();
+    bsrv2.begin_drain();
   });
 }

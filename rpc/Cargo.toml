@@ -45,6 +45,10 @@ path = "../quic_plain"
 version = "0.2.2"
 path = "../../core/slab"
 
+[dependencies.hio_sync]
+version = "0.2.2"
+path = "../../core/sync"
+
 [dependencies.hio_trait]
 version = "0.2.2"
 path = "../../core/trait"

@@ -5,6 +5,7 @@ mod selector;
 
 use std::{
   cell::RefCell,
+  future::Future,
   mem,
   net::SocketAddr,
   pin::pin,
@@ -84,6 +85,14 @@ impl MultiPathCfg {
       Plane::Bulk => self.bulk_sched,
     }
   }
+}
+
+struct HedgedCall<'a> {
+  plane: Plane,
+  service_id: u32,
+  method_id: u32,
+  payload: &'a [u8],
+  opts: &'a CallOpts,
 }
 
 struct PathSlot<C: RpcConn> {
@@ -168,6 +177,35 @@ struct ClientInner<C: RpcConn, S> {
   cfg: MultiPathCfg,
   selector: S,
   slots: Vec<PathSlot<C>>,
+}
+
+impl<C: RpcConn, S> ClientInner<C, S> {
+  /// Collects slot views matching `plane` and not in `excluded_mask` into a stack buffer.
+  fn collect_views<const SKIP_OPEN: bool>(
+    &mut self,
+    plane: Plane,
+    now: Instant,
+    excluded_mask: u16,
+    buf: &mut [PathSlotView; MAX_PATHS],
+  ) -> usize {
+    let cfg = self.cfg;
+    let mut cnt = 0;
+    for (idx, slot) in self.slots.iter_mut().enumerate() {
+      if cnt >= MAX_PATHS {
+        break;
+      }
+      if (excluded_mask & (1_u16 << idx)) != 0 || !slot.meta.planes.contains(plane) {
+        continue;
+      }
+      slot.refresh_state(now, &cfg);
+      if SKIP_OPEN && slot.state == PathState::CircuitOpen {
+        continue;
+      }
+      buf[cnt] = slot.view(idx, now);
+      cnt += 1;
+    }
+    cnt
+  }
 }
 
 struct InflightGuard<'a, C: RpcConn, S> {
@@ -290,16 +328,9 @@ impl<C: RpcConn, S: PathSelector> MultiPathRpcClient<C, S> {
   #[must_use]
   pub fn slot_views_at(&self, plane: Plane, now: Instant) -> Vec<PathSlotView> {
     let mut inner = self.inner.borrow_mut();
-    let cfg = inner.cfg;
-    let mut out = Vec::with_capacity(inner.slots.len());
-    for (idx, slot) in inner.slots.iter_mut().enumerate() {
-      if !slot.meta.planes.contains(plane) {
-        continue;
-      }
-      slot.refresh_state(now, &cfg);
-      out.push(slot.view(idx, now));
-    }
-    out
+    let mut buf = [PathSlotView::ZERO; MAX_PATHS];
+    let cnt = inner.collect_views::<false>(plane, now, 0, &mut buf);
+    buf[..cnt].to_vec()
   }
 
   /// Selects a primary path slot index at `now`, returning `None` if all matching paths are open.
@@ -312,20 +343,11 @@ impl<C: RpcConn, S: PathSelector> MultiPathRpcClient<C, S> {
     now: Instant,
   ) -> Option<usize> {
     let mut inner = self.inner.borrow_mut();
-    let cfg = inner.cfg;
-    let mut cands = Vec::with_capacity(MAX_PATHS);
-    for (idx, slot) in inner.slots.iter_mut().enumerate() {
-      if !slot.meta.planes.contains(plane) {
-        continue;
-      }
-      slot.refresh_state(now, &cfg);
-      if slot.state != PathState::CircuitOpen {
-        cands.push(slot.view(idx, now));
-      }
-    }
+    let mut cands = [PathSlotView::ZERO; MAX_PATHS];
+    let cnt = inner.collect_views::<true>(plane, now, 0, &mut cands);
     let chosen = inner
       .selector
-      .select(&cands, mode, payload_bytes, ordered_bulk)?;
+      .select(&cands[..cnt], mode, payload_bytes, ordered_bulk)?;
     if let Some(slot) = inner.slots.get_mut(chosen)
       && slot.state == PathState::Standby
     {
@@ -418,9 +440,20 @@ impl<C: RpcConn, S: PathSelector> MultiPathRpcClient<C, S> {
       return Err(RpcErr::Timeout);
     }
     let payload = encode_msg(req)?;
+    let payload_len = payload.len();
+    let mut tried_mask = 0_u16;
     if plan.mode == SchedMode::Hedged
       && let Some(resp) = self
-        .try_hedged_round(plan.plane, service_id, method_id, &payload, &opts)
+        .try_hedged_round(
+          HedgedCall {
+            plane: plan.plane,
+            service_id,
+            method_id,
+            payload: &payload,
+            opts: &opts,
+          },
+          &mut tried_mask,
+        )
         .await?
     {
       return decode_msg(&resp);
@@ -428,7 +461,7 @@ impl<C: RpcConn, S: PathSelector> MultiPathRpcClient<C, S> {
 
     let max_attempts = self.path_count().clamp(1, MAX_PATHS);
     let mut last_err = RpcErr::Closed;
-    let mut tried_mask = 0_u16;
+    let mut payload_opt = Some(payload);
     for attempt in 0..max_attempts {
       if opts.cancel.as_ref().is_some_and(CancelToken::is_canceled) {
         return Err(RpcErr::Canceled);
@@ -437,13 +470,14 @@ impl<C: RpcConn, S: PathSelector> MultiPathRpcClient<C, S> {
         return Err(RpcErr::Timeout);
       }
       let now = Instant::now();
-      let (Some(slot), healthy_cnt) = self.select_unexcluded(plan, payload.len(), now, tried_mask)
+      let (Some(slot), healthy_cnt) = self.select_unexcluded(plan, payload_len, now, tried_mask)
       else {
         break;
       };
       tried_mask |= 1_u16 << slot;
+      let has_more_cands = healthy_cnt > 1 && attempt + 1 < max_attempts;
       let attempt_opts = match opts.budget {
-        Some(b) if healthy_cnt > 1 && attempt + 1 < max_attempts => {
+        Some(b) if has_more_cands => {
           let Some(rem) = b.remaining() else {
             return Err(RpcErr::Timeout);
           };
@@ -456,8 +490,19 @@ impl<C: RpcConn, S: PathSelector> MultiPathRpcClient<C, S> {
         }
         _ => opts.clone(),
       };
+      let req_bytes = if has_more_cands {
+        match payload_opt.as_ref() {
+          Some(bytes) => bytes.clone(),
+          None => break,
+        }
+      } else {
+        match payload_opt.take() {
+          Some(bytes) => bytes,
+          None => break,
+        }
+      };
       match self
-        .exec_on_slot(slot, service_id, method_id, payload.clone(), attempt_opts)
+        .exec_on_slot(slot, service_id, method_id, req_bytes, attempt_opts)
         .await
       {
         Ok(bytes) => {
@@ -485,21 +530,11 @@ impl<C: RpcConn, S: PathSelector> MultiPathRpcClient<C, S> {
     excluded_mask: u16,
   ) -> (Option<usize>, usize) {
     let mut inner = self.inner.borrow_mut();
-    let cfg = inner.cfg;
-    let mut cands = Vec::with_capacity(MAX_PATHS);
-    for (idx, slot) in inner.slots.iter_mut().enumerate() {
-      if (excluded_mask & (1_u16 << idx)) != 0 || !slot.meta.planes.contains(plan.plane) {
-        continue;
-      }
-      slot.refresh_state(now, &cfg);
-      if slot.state != PathState::CircuitOpen {
-        cands.push(slot.view(idx, now));
-      }
-    }
-    let cnt = cands.len();
+    let mut cands = [PathSlotView::ZERO; MAX_PATHS];
+    let cnt = inner.collect_views::<true>(plan.plane, now, excluded_mask, &mut cands);
     let chosen = inner
       .selector
-      .select(&cands, plan.mode, payload_bytes, plan.ordered_bulk);
+      .select(&cands[..cnt], plan.mode, payload_bytes, plan.ordered_bulk);
     if let Some(idx) = chosen
       && let Some(slot) = inner.slots.get_mut(idx)
       && slot.state == PathState::Standby
@@ -509,47 +544,73 @@ impl<C: RpcConn, S: PathSelector> MultiPathRpcClient<C, S> {
     (chosen, cnt)
   }
 
+  async fn resolve_hedged_second(
+    &self,
+    first_slot: usize,
+    first_err: RpcErr,
+    second_slot: usize,
+    second_fut: impl Future<Output = RpcResult<Vec<u8>>>,
+  ) -> RpcResult<Option<Vec<u8>>> {
+    if matches!(
+      first_err,
+      RpcErr::Canceled | RpcErr::Status { .. } | RpcErr::Codec(_)
+    ) {
+      return Err(first_err);
+    }
+    self.record_failure_at(
+      first_slot,
+      Instant::now(),
+      matches!(first_err, RpcErr::Closed | RpcErr::Draining),
+    );
+    match second_fut.await {
+      Ok(bytes) => {
+        self.record_success_at(second_slot, Instant::now());
+        Ok(Some(bytes))
+      }
+      Err(err @ (RpcErr::Canceled | RpcErr::Status { .. } | RpcErr::Codec(_))) => Err(err),
+      Err(err) => {
+        self.record_failure_at(
+          second_slot,
+          Instant::now(),
+          matches!(err, RpcErr::Closed | RpcErr::Draining),
+        );
+        Ok(None)
+      }
+    }
+  }
+
   async fn try_hedged_round(
     &self,
-    plane: Plane,
-    service_id: u32,
-    method_id: u32,
-    payload: &[u8],
-    opts: &CallOpts,
+    call: HedgedCall<'_>,
+    tried_mask: &mut u16,
   ) -> RpcResult<Option<Vec<u8>>> {
     let now = Instant::now();
     let (primary, hedge, delay) = {
       let mut inner = self.inner.borrow_mut();
-      let cfg = inner.cfg;
-      let mut cands = Vec::with_capacity(MAX_PATHS);
-      for (idx, slot) in inner.slots.iter_mut().enumerate() {
-        if !slot.meta.planes.contains(plane) {
-          continue;
-        }
-        slot.refresh_state(now, &cfg);
-        if slot.state != PathState::CircuitOpen {
-          cands.push(slot.view(idx, now));
-        }
-      }
-      let Some(p) = inner
-        .selector
-        .select(&cands, SchedMode::LowestRtt, payload.len(), false)
-      else {
+      let mut cands = [PathSlotView::ZERO; MAX_PATHS];
+      let cnt = inner.collect_views::<true>(call.plane, now, *tried_mask, &mut cands);
+      let Some(p) = inner.selector.select(
+        &cands[..cnt],
+        SchedMode::LowestRtt,
+        call.payload.len(),
+        false,
+      ) else {
         return Ok(None);
       };
-      let h = inner.selector.select_hedge(p, &cands);
-      (p, h, cfg.hedge_delay)
+      let h = inner.selector.select_hedge(p, &cands[..cnt]);
+      (p, h, inner.cfg.hedge_delay)
     };
     let Some(hedge_slot) = hedge else {
       return Ok(None);
     };
 
+    *tried_mask |= 1_u16 << primary;
     let mut p_fut = pin!(self.exec_on_slot(
       primary,
-      service_id,
-      method_id,
-      payload.to_vec(),
-      opts.clone()
+      call.service_id,
+      call.method_id,
+      call.payload.to_vec(),
+      call.opts.clone()
     ));
     let mut timer = pin!(sleep(delay));
     match select(p_fut.as_mut(), timer.as_mut()).await {
@@ -571,12 +632,13 @@ impl<C: RpcConn, S: PathSelector> MultiPathRpcClient<C, S> {
       Either::Right(()) => {}
     }
 
+    *tried_mask |= 1_u16 << hedge_slot;
     let mut h_fut = pin!(self.exec_on_slot(
       hedge_slot,
-      service_id,
-      method_id,
-      payload.to_vec(),
-      opts.clone()
+      call.service_id,
+      call.method_id,
+      call.payload.to_vec(),
+      call.opts.clone()
     ));
     match select(p_fut.as_mut(), h_fut.as_mut()).await {
       Either::Left(Ok(bytes)) => {
@@ -587,51 +649,15 @@ impl<C: RpcConn, S: PathSelector> MultiPathRpcClient<C, S> {
         self.record_success_at(hedge_slot, Instant::now());
         Ok(Some(bytes))
       }
-      Either::Left(Err(err @ (RpcErr::Canceled | RpcErr::Status { .. } | RpcErr::Codec(_))))
-      | Either::Right(Err(err @ (RpcErr::Canceled | RpcErr::Status { .. } | RpcErr::Codec(_)))) => {
-        Err(err)
-      }
       Either::Left(Err(err)) => {
-        self.record_failure_at(
-          primary,
-          Instant::now(),
-          matches!(err, RpcErr::Closed | RpcErr::Draining),
-        );
-        match h_fut.await {
-          Ok(bytes) => {
-            self.record_success_at(hedge_slot, Instant::now());
-            Ok(Some(bytes))
-          }
-          Err(h_err) => {
-            self.record_failure_at(
-              hedge_slot,
-              Instant::now(),
-              matches!(h_err, RpcErr::Closed | RpcErr::Draining),
-            );
-            Ok(None)
-          }
-        }
+        self
+          .resolve_hedged_second(primary, err, hedge_slot, h_fut)
+          .await
       }
       Either::Right(Err(err)) => {
-        self.record_failure_at(
-          hedge_slot,
-          Instant::now(),
-          matches!(err, RpcErr::Closed | RpcErr::Draining),
-        );
-        match p_fut.await {
-          Ok(bytes) => {
-            self.record_success_at(primary, Instant::now());
-            Ok(Some(bytes))
-          }
-          Err(p_err) => {
-            self.record_failure_at(
-              primary,
-              Instant::now(),
-              matches!(p_err, RpcErr::Closed | RpcErr::Draining),
-            );
-            Ok(None)
-          }
-        }
+        self
+          .resolve_hedged_second(hedge_slot, err, primary, p_fut)
+          .await
       }
     }
   }

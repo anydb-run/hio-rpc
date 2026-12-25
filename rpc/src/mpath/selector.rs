@@ -1,6 +1,6 @@
 //! Plane masks, path metadata, freshness views, and ECF/BLEST multi-path selection.
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 use hio_quic_core::recovery::PathTelemetry;
 
@@ -218,6 +218,27 @@ pub struct PathSlotView {
   pub cold_probes: u32,
   /// Milliseconds elapsed since the last telemetry/call sample.
   pub last_sample_age_ms: u64,
+}
+
+impl PathSlotView {
+  /// Stack-array sentinel used only to prefill fixed-size candidate scratch buffers.
+  pub(super) const ZERO: Self = Self {
+    index: 0,
+    meta: PathMeta::new(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)),
+    state: PathState::CircuitOpen,
+    telemetry: PathTelemetry {
+      srtt_us: 0,
+      min_rtt_us: 0,
+      bw_bps: 0,
+      cwnd_avail: 0,
+      inflight_byte: 0,
+      loss_ppm: 0,
+    },
+    inflight_rpcs: 0,
+    queued_bytes: 0,
+    cold_probes: 0,
+    last_sample_age_ms: u64::MAX,
+  };
 }
 
 /// Synchronous `!Send` multi-path selection policy over [`PathSlotView`] snapshots.

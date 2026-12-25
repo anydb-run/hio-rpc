@@ -9,7 +9,7 @@ use std::{
   time::{Duration, Instant},
 };
 
-use hio_exec::{Either, JoinHandle, select, sleep, spawn_local};
+use hio_exec::{JoinHandle, select, sleep, spawn_local, yield_now};
 use hio_net::NetCore;
 use hio_quic_core::{
   MAX_UDP,
@@ -24,8 +24,8 @@ use ihash::{HashMap, HashMapExt};
 pub use crate::conn::PlainCfg;
 use crate::{
   batch::{
-    EndpointCaps, EndpointStats, PacketPool, RECV_TIMEOUT, flush_batch, probe_caps,
-    recv_batch_class, split_gro_segments,
+    EndpointCaps, EndpointStats, PacketPool, flush_batch, probe_caps, recv_batch_class,
+    split_gro_segments,
   },
   conn::{
     CloseKind, ConnPhase, ConnState, DEFAULT_MAX_UDP, ShortPkt, decode_hello, fresh_client_dcid,
@@ -33,7 +33,7 @@ use crate::{
   },
   conn_handle::PlainConn,
   protect::PlainProtect,
-  waiter::{WaitNotify, YieldOnce},
+  waiter::WaitNotify,
 };
 
 /// Maximum sleep wait between transmit loop polls when idle.
@@ -481,45 +481,37 @@ impl<D: UdpDriver + 'static> PlainEndpoint<D> {
 
     let rx_inner = Rc::clone(&inner);
     let rx_task = spawn_local(async move {
-      let recv_batch =
+      let mut recv_batch =
         UdpRecvBatch::from_net_pool(rx_inner.sock.net_core().pool(), BATCH_CAP, recv_class);
-      let mut recv_fut = Box::pin(rx_inner.sock.recv_batch(recv_batch));
       let mut scratch = Vec::with_capacity(cfg.max_udp.max(1500));
       loop {
         if rx_inner.closed.get() {
           break;
         }
-        match select(&mut recv_fut, sleep(RECV_TIMEOUT)).await {
-          Either::Left((res, mut batch)) => {
-            let Ok(cnt) = res else {
-              break;
-            };
-            let now = Instant::now();
-            let mut seg_total = 0_u64;
-            for idx in 0..cnt {
-              if let Some((data, meta)) = batch.pkt(idx) {
-                for seg in split_gro_segments(data, meta.gso_seg) {
-                  scratch.clear();
-                  scratch.extend_from_slice(seg);
-                  rx_inner.on_datagram(now, &mut scratch, meta.addr);
-                  seg_total = seg_total.saturating_add(1);
-                }
-              }
+        let (res, mut batch) = rx_inner.sock.recv_batch(recv_batch).await;
+        let Ok(cnt) = res else {
+          break;
+        };
+        let now = Instant::now();
+        let mut seg_total = 0_u64;
+        for idx in 0..cnt {
+          if let Some((data, meta)) = batch.pkt(idx) {
+            for seg in split_gro_segments(data, meta.gso_seg) {
+              scratch.clear();
+              scratch.extend_from_slice(seg);
+              rx_inner.on_datagram(now, &mut scratch, meta.addr);
+              seg_total = seg_total.saturating_add(1);
             }
-            {
-              let mut stats = rx_inner.stats.borrow_mut();
-              stats.rx_batches = stats.rx_batches.saturating_add(1);
-              stats.rx_datagrams = stats.rx_datagrams.saturating_add(cnt as u64);
-              stats.rx_gro_segments = stats.rx_gro_segments.saturating_add(seg_total);
-            }
-            batch.reset();
-            recv_fut = Box::pin(rx_inner.sock.recv_batch(batch));
-          }
-          Either::Right(()) => {
-            let mut stats = rx_inner.stats.borrow_mut();
-            stats.recv_timeouts = stats.recv_timeouts.saturating_add(1);
           }
         }
+        {
+          let mut stats = rx_inner.stats.borrow_mut();
+          stats.rx_batches = stats.rx_batches.saturating_add(1);
+          stats.rx_datagrams = stats.rx_datagrams.saturating_add(cnt as u64);
+          stats.rx_gro_segments = stats.rx_gro_segments.saturating_add(seg_total);
+        }
+        batch.reset();
+        recv_batch = batch;
       }
     });
 
@@ -551,12 +543,12 @@ impl<D: UdpDriver + 'static> PlainEndpoint<D> {
           break;
         }
         if more {
-          YieldOnce(true).await;
+          yield_now().await;
           continue;
         }
         if tx_inner.tx_dirty.replace(false) {
           if sent_any {
-            YieldOnce(true).await;
+            yield_now().await;
           }
           continue;
         }
@@ -566,7 +558,7 @@ impl<D: UdpDriver + 'static> PlainEndpoint<D> {
               .saturating_duration_since(Instant::now())
               .min(MAX_IDLE_WAIT);
             if wait.is_zero() {
-              YieldOnce(true).await;
+              yield_now().await;
             } else {
               let _ = select(tx_inner.wait_tx_dirty(), sleep(wait)).await;
             }

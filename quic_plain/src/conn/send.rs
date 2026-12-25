@@ -137,6 +137,7 @@ impl ConnState {
           self.close_sent = true;
           self.last_close_sent = Some(now);
           out.push_back((self.peer_addr, pkt));
+          self.ready_notify.wake_all();
         }
         false
       }

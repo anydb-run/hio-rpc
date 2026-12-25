@@ -12,8 +12,6 @@ use hio_udp::{BATCH_CAP, SegSize, UdpSendBatch, UdpSock};
 pub(crate) const POOL_CAP: usize = BATCH_CAP * 4;
 /// Explicit timeout applied to async batched send fallbacks.
 pub(crate) const SEND_TIMEOUT: Duration = Duration::from_millis(200);
-/// Explicit timeout applied to receive batches so shutdown/idle checks stay responsive.
-pub(crate) const RECV_TIMEOUT: Duration = Duration::from_millis(50);
 
 /// Observed runtime capabilities of a bound [`PlainEndpoint`](crate::PlainEndpoint).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,8 +63,6 @@ pub struct EndpointStats {
   pub pool_misses: u64,
   /// Number of async batched sends aborted by timeout.
   pub send_timeouts: u64,
-  /// Number of `recv_batch` waits cancelled by poll timeout.
-  pub recv_timeouts: u64,
   /// Cumulative per-connection timer/transmit visits by the transmit loop.
   pub tx_conn_polls: u64,
 }

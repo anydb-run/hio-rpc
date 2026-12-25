@@ -159,12 +159,21 @@ impl<D: UdpDriver> Endpoint<D> {
   pub async fn run(&self, shutdown: &ShutdownFlag) -> Result<()> {
     let class = self.inner.borrow().udp_size_class;
     let recv = UdpRecvBatch::from_net_pool(self.sock.net_core().pool(), BATCH_CAP, class);
-    let mut recv_fut = Box::pin(self.sock.recv_batch(recv));
+    let mut recv_fut = pin!(self.sock.recv_batch(recv));
+    let mut parked_batch: Option<UdpRecvBatch> = None;
+    let mut recv_retry_at: Option<Instant> = None;
     let mut pending: VecDeque<(SocketAddr, Vec<u8>)> = VecDeque::new();
     let mut out: Vec<(SocketAddr, Vec<u8>)> = Vec::new();
     let mut recv_fail = 0_u32;
     loop {
       let now = Instant::now();
+      if let Some(until) = recv_retry_at
+        && now >= until
+        && let Some(batch) = parked_batch.take()
+      {
+        recv_retry_at = None;
+        recv_fut.as_mut().set(self.sock.recv_batch(batch));
+      }
       if shutdown.hit() {
         self.inner.borrow_mut().start_drain(now);
       }
@@ -178,44 +187,65 @@ impl<D: UdpDriver> Endpoint<D> {
         return Ok(());
       }
       let draining = self.inner.borrow().draining;
-      let wait = self
+      let mut wait = self
         .inner
         .borrow()
         .wait_hint(Instant::now(), !pending.is_empty());
+      if let Some(until) = recv_retry_at {
+        let rem = until.saturating_duration_since(Instant::now());
+        wait = Some(wait.map_or(rem, |cur| cur.min(rem)));
+      }
       let notify = Rc::clone(&self.inner.borrow().notify);
       let mut wait_fut = pin!(notify.notified());
       wait_fut.as_mut().enable();
       // Park with zero polling timers: handle commands wake via intrusive
       // `Notified`, datagrams wake via `recv_fut`, and `shutdown.wait()` wakes
       // immediately once `ShutdownFlag` flips while not yet draining.
-      let recv_ready = match (draining, wait) {
-        (false, Some(dur)) => {
-          match select(
-            select(&mut recv_fut, wait_fut),
+      let recv_ready = if recv_retry_at.is_none() {
+        match (draining, wait) {
+          (false, Some(dur)) => match select(
+            select(recv_fut.as_mut(), wait_fut),
             select(shutdown.wait(), sleep(dur)),
           )
           .await
           {
             Either::Left(Either::Left(pkt)) => Some(pkt),
             _ => None,
+          },
+          (false, None) => {
+            match select(select(recv_fut.as_mut(), wait_fut), shutdown.wait()).await {
+              Either::Left(Either::Left(pkt)) => Some(pkt),
+              _ => None,
+            }
           }
+          (true, Some(dur)) => {
+            match select(select(recv_fut.as_mut(), wait_fut), sleep(dur)).await {
+              Either::Left(Either::Left(pkt)) => Some(pkt),
+              _ => None,
+            }
+          }
+          (true, None) => match select(recv_fut.as_mut(), wait_fut).await {
+            Either::Left(pkt) => Some(pkt),
+            Either::Right(()) => None,
+          },
         }
-        (false, None) => match select(select(&mut recv_fut, wait_fut), shutdown.wait()).await {
-          Either::Left(Either::Left(pkt)) => Some(pkt),
-          _ => None,
-        },
-        (true, Some(dur)) => match select(select(&mut recv_fut, wait_fut), sleep(dur)).await {
-          Either::Left(Either::Left(pkt)) => Some(pkt),
-          _ => None,
-        },
-        (true, None) => match select(&mut recv_fut, wait_fut).await {
-          Either::Left(pkt) => Some(pkt),
-          Either::Right(()) => None,
-        },
+      } else {
+        match (draining, wait) {
+          (false, Some(dur)) => {
+            let _ = select(wait_fut, select(shutdown.wait(), sleep(dur))).await;
+          }
+          (false, None) => {
+            let _ = select(wait_fut, shutdown.wait()).await;
+          }
+          (true, Some(dur)) => {
+            let _ = select(wait_fut, sleep(dur)).await;
+          }
+          (true, None) => wait_fut.await,
+        }
+        None
       };
-      if let Some((res, batch)) = recv_ready {
+      if let Some((res, mut batch)) = recv_ready {
         let now = Instant::now();
-        let mut batch = batch;
         match res {
           Ok(cnt) => {
             recv_fail = 0;
@@ -225,18 +255,20 @@ impl<D: UdpDriver> Endpoint<D> {
                 inner.on_datagram(now, data, meta.addr);
               }
             }
+            batch.reset();
+            recv_fut.as_mut().set(self.sock.recv_batch(batch));
           }
           Err(err) => {
             recv_fail = recv_fail.saturating_add(1);
             if recv_fail >= RECV_FAIL_MAX {
               return Err(Error::from(err));
             }
-            let backoff = Duration::from_millis(1_u64 << recv_fail.min(6));
-            sleep(backoff.min(RECV_BACKOFF_MAX)).await;
+            let backoff = Duration::from_millis(1_u64 << recv_fail.min(6)).min(RECV_BACKOFF_MAX);
+            batch.reset();
+            parked_batch = Some(batch);
+            recv_retry_at = Some(now + backoff);
           }
         }
-        batch.reset();
-        recv_fut = Box::pin(self.sock.recv_batch(batch));
       }
     }
   }

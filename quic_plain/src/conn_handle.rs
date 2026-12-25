@@ -3,10 +3,12 @@
 use std::{
   cell::RefCell,
   net::SocketAddr,
+  pin::pin,
   rc::Rc,
   time::{Duration, Instant},
 };
 
+use hio_exec::{Either, select, sleep};
 use hio_quic_core::{
   dcid::DCID_LEN,
   error::{Error, Result},
@@ -19,7 +21,6 @@ use crate::{
   conn::{CloseKind, ConnPhase, ConnState, StreamEntry},
   endpoint::EndpointInner,
   stream::PlainStream,
-  waiter::YieldOnce,
 };
 
 /// Active plaintext QUIC connection handle.
@@ -150,16 +151,21 @@ impl<D: UdpDriver + 'static> PlainConn<D> {
       let dcid = conn.local_dcid;
       self.inner.schedule_locked(dcid, &mut conn, now);
     }
-    let deadline = now + Duration::from_millis(5);
+    let notify = Rc::clone(&self.conn.borrow().ready_notify);
+    let mut deadline = pin!(sleep(Duration::from_millis(5)));
     loop {
+      let mut wait = pin!(notify.wait());
       let done = {
         let conn = self.conn.borrow();
         conn.close_sent || conn.phase == ConnPhase::Closed
       };
-      if done || Instant::now() >= deadline {
+      if done {
         break;
       }
-      YieldOnce(true).await;
+      match select(wait.as_mut(), deadline.as_mut()).await {
+        Either::Left(()) => {}
+        Either::Right(()) => break,
+      }
     }
   }
 }

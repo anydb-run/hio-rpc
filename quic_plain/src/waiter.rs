@@ -1,11 +1,6 @@
 //! Cancel-safe single-core `!Send` synchronization waiters backed by `hio_sync::Notify`.
 
-use std::{
-  cell::Cell,
-  future::Future,
-  pin::Pin,
-  task::{Context, Poll, Waker},
-};
+use std::{cell::Cell, task::Waker};
 
 struct ActiveWaitGuard<'a>(&'a Cell<usize>);
 
@@ -82,22 +77,5 @@ impl SingleWaiter {
   #[inline]
   pub(crate) fn is_armed(&self) -> bool {
     self.waker.is_some()
-  }
-}
-
-/// Cooperative single-poll yield so `rx_task` runs between large transmit bursts.
-pub(crate) struct YieldOnce(pub(crate) bool);
-
-impl Future for YieldOnce {
-  type Output = ();
-
-  fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
-    if self.0 {
-      self.0 = false;
-      cx.waker().wake_by_ref();
-      Poll::Pending
-    } else {
-      Poll::Ready(())
-    }
   }
 }
