@@ -202,7 +202,9 @@ where
   if listener_li.len() != 1 {
     return Err(RestartError::Protocol("expected exactly one listener"));
   }
-  Ok(listener_li.pop().expect("length checked above"))
+  listener_li
+    .pop()
+    .ok_or(RestartError::Protocol("expected exactly one listener"))
 }
 
 /// Receives every listening descriptor and adopts each on `core`.

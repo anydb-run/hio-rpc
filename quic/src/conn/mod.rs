@@ -303,7 +303,7 @@ impl Conn {
     conn.peer_cid = orig_dcid.clone();
     conn.orig_dcid = orig_dcid.clone();
     conn.peer_addr = peer_addr;
-    conn.key_li[SPACE_INITIAL] = Some(initial_key_set(&orig_dcid, Side::Client));
+    conn.key_li[SPACE_INITIAL] = Some(initial_key_set(&orig_dcid, Side::Client)?);
     // Only a server is limited by the three-times rule.
     conn.anti.validated = true;
     conn.drive_tls(now)?;

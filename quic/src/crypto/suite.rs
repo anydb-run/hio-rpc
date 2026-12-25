@@ -10,6 +10,8 @@ use rustls::crypto::CryptoProvider;
 use rustls::quic::Suite;
 use rustls_graviola_quic::suites::TLS13_AES_128_GCM_SHA256;
 
+use crate::error::{Error, Result};
+
 /// Returns the graviola provider with QUIC packet protection attached.
 #[cfg(any(test, feature = "test-support"))]
 pub fn provider() -> CryptoProvider {
@@ -17,10 +19,9 @@ pub fn provider() -> CryptoProvider {
 }
 
 /// Returns the AES-128-GCM-SHA256 suite used to protect Initial packets.
-pub fn initial_suite() -> Suite {
+pub fn initial_suite() -> Result<Suite> {
   TLS13_AES_128_GCM_SHA256
     .tls13()
-    .expect("AES-128-GCM is a TLS 1.3 suite")
-    .quic_suite()
-    .expect("AES-128-GCM is QUIC-compatible")
+    .and_then(|suite| suite.quic_suite())
+    .ok_or(Error::Protocol("AES-128-GCM is not a QUIC TLS 1.3 suite"))
 }

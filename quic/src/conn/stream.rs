@@ -232,16 +232,6 @@ impl Conn {
     result
   }
 
-  /// Whether the send side of `id` is fully acknowledged.
-  #[cfg(test)]
-  pub fn send_done(&self, id: u64) -> bool {
-    self
-      .stream
-      .get(&id)
-      .and_then(|stream| stream.send.as_ref())
-      .is_none_or(SendSide::all_acked)
-  }
-
   /// Pops the next peer-initiated bidirectional stream.
   #[inline]
   pub fn take_bidi(&mut self) -> Option<u64> {

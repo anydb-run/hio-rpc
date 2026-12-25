@@ -31,6 +31,7 @@ use crate::{
   frame::Frame,
   packet::{self, PacketKind, SPACE_DATA, SPACE_HANDSHAKE, SPACE_INITIAL},
   recovery::SentPacket,
+  stream::SendSide,
 };
 
 /// Client policy with a TLS configuration that never dials.
@@ -815,7 +816,7 @@ fn finish_after_data_is_acked_still_needs_a_sent_and_acked_fin() {
   });
   conn.finish_stream(id).expect("finish");
   assert!(
-    !conn.send_done(id),
+    !send_done(&conn, id),
     "FIN was not sent yet, so the stream is not done"
   );
   conn.reap_stream();
@@ -832,14 +833,22 @@ fn finish_after_data_is_acked_still_needs_a_sent_and_acked_fin() {
     .take(0)
     .expect("FIN frame");
   assert_eq!(fin, (5, 0, true));
-  assert!(!conn.send_done(id), "FIN is not acknowledged yet");
+  assert!(!send_done(&conn, id), "FIN is not acknowledged yet");
   conn.on_frame_acked(Frame::Stream {
     id,
     offset: 5,
     fin: true,
     data: Vec::new(),
   });
-  assert!(conn.send_done(id));
+  assert!(send_done(&conn, id));
+}
+
+fn send_done(conn: &Conn, id: u64) -> bool {
+  conn
+    .stream
+    .get(&id)
+    .and_then(|stream| stream.send.as_ref())
+    .is_none_or(SendSide::all_acked)
 }
 
 #[test]
@@ -922,7 +931,7 @@ fn path_validation_replays_the_flight_and_clears_probes() {
 /// `emit_path` only needs some data-space keys; the Initial suite is a
 /// convenient stand-in for a unit test that never decodes the datagram.
 fn install_data_key_set(conn: &mut Conn) {
-  let keys = initial_key_set(&conn.peer_cid, Side::Client);
+  let keys = initial_key_set(&conn.peer_cid, Side::Client).expect("initial keys");
   conn.key_li[SPACE_DATA] = Some(keys);
 }
 
@@ -1038,7 +1047,7 @@ fn server_with(dcid: &[u8], scid: &[u8]) -> Conn {
     addr(),
     &ResetKey::new(&[7; 32]),
     Instant::now(),
-    initial_key_set(dcid, Side::Server),
+    initial_key_set(dcid, Side::Server).expect("initial keys"),
   )
   .expect("server connection");
   conn.anti.validated = true;
@@ -1067,7 +1076,8 @@ fn retry_server_with(
   conn.peer_cid = client_scid.to_vec();
   conn.orig_dcid = orig_dcid.to_vec();
   conn.peer_addr = addr();
-  conn.key_li[SPACE_INITIAL] = Some(initial_key_set(retry_scid, Side::Server));
+  conn.key_li[SPACE_INITIAL] =
+    Some(initial_key_set(retry_scid, Side::Server).expect("initial keys"));
   conn.anti.validated = true;
   conn
 }
@@ -1127,7 +1137,7 @@ fn client_discards_initial_keys_after_its_handshake_flight() {
 /// Builds a server-protected Initial carrying `payload`.
 #[cfg(not(miri))]
 fn server_initial(dcid: &[u8], scid: &[u8], orig_dcid: &[u8], payload: &[u8]) -> Vec<u8> {
-  let keys = initial_key_set(orig_dcid, Side::Server);
+  let keys = initial_key_set(orig_dcid, Side::Server).expect("initial keys");
   let cfg = packet::EncodeCfg {
     kind: PacketKind::Initial,
     dcid,

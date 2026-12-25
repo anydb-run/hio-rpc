@@ -89,7 +89,7 @@ fn hex(text: &str) -> Vec<u8> {
 /// Decrypts one Initial packet and returns its plaintext.
 fn decrypt_initial(datagram: &[u8], side: Side) -> (Vec<u8>, u64, PacketMeta) {
   let orig_dcid = [0x83, 0x94, 0xc8, 0xf0, 0x3e, 0x51, 0x57, 0x08];
-  let key_set = initial_key_set(&orig_dcid, side);
+  let key_set = initial_key_set(&orig_dcid, side).expect("initial keys");
   let meta = packet::parse(datagram, 0, 8).expect("parse Initial");
   let mut buf = datagram.to_vec();
   let pn = packet::unprotect(key_set.remote_hp.as_ref(), &mut buf, &meta, None).expect("unprotect");
@@ -333,8 +333,8 @@ fn packet_number_encoding_uses_the_shortest_safe_width() {
 fn coalesced_packet_is_rebased_after_copying() {
   let dcid = [0x33; 8];
   let scid = [0x44; 8];
-  let client = initial_key_set(&dcid, Side::Client);
-  let server = initial_key_set(&dcid, Side::Server);
+  let client = initial_key_set(&dcid, Side::Client).expect("client initial keys");
+  let server = initial_key_set(&dcid, Side::Server).expect("server initial keys");
   let mut data = Vec::new();
   for (pn, payload) in [(0_u64, b"first".as_slice()), (1, b"second")] {
     let cfg = EncodeCfg {
@@ -371,8 +371,8 @@ fn coalesced_packet_is_rebased_after_copying() {
 fn coalesced_short_header_packet_rebases_without_underflow() {
   let dcid = [0x33; 8];
   let scid = [0x44; 8];
-  let client = initial_key_set(&dcid, Side::Client);
-  let server = initial_key_set(&dcid, Side::Server);
+  let client = initial_key_set(&dcid, Side::Client).expect("client initial keys");
+  let server = initial_key_set(&dcid, Side::Server).expect("server initial keys");
   let mut data = Vec::new();
   // RFC 9000 §12.2 allows a short header as the last packet of a datagram
   // coalesced behind a long-header packet.
@@ -463,8 +463,8 @@ fn borrowed_frame_decode_keeps_payload_in_the_packet() {
 fn initial_roundtrip_for_arbitrary_payload() {
   let dcid = [0x11; 8];
   let scid = [0x22; 8];
-  let client = initial_key_set(&dcid, Side::Client);
-  let server = initial_key_set(&dcid, Side::Server);
+  let client = initial_key_set(&dcid, Side::Client).expect("client initial keys");
+  let server = initial_key_set(&dcid, Side::Server).expect("server initial keys");
   let cfg = EncodeCfg {
     kind: PacketKind::Initial,
     dcid: &dcid,

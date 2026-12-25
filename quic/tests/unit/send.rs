@@ -223,7 +223,7 @@ fn application_close_with_1rtt_keys_stays_an_application_close() {
     Conn::new_client(&client_cfg(), addr, "localhost", now).expect("client connection");
   let cid = conn.local_cid.clone();
   // A real 1-RTT key set is not needed to check the frame choice.
-  conn.key_li[SPACE_DATA] = Some(initial_key_set(&cid, Side::Client));
+  conn.key_li[SPACE_DATA] = Some(initial_key_set(&cid, Side::Client).expect("initial keys"));
   conn.close_app(0x100, b"stop", now);
 
   let mut out = Vec::new();
@@ -302,7 +302,7 @@ fn data_conn(now: Instant) -> Conn {
   let cid = conn.local_cid.clone();
   conn.discard_space(SPACE_INITIAL);
   conn.discard_space(SPACE_HANDSHAKE);
-  conn.key_li[SPACE_DATA] = Some(initial_key_set(&cid, Side::Client));
+  conn.key_li[SPACE_DATA] = Some(initial_key_set(&cid, Side::Client).expect("initial keys"));
   conn.established = true;
   conn.state = State::Established;
   conn.handshake_confirmed = true;

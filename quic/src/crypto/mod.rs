@@ -239,9 +239,9 @@ impl TlsSession {
 
 /// Derives the Initial packet keys of `side` from the client's destination
 /// connection ID.
-pub fn initial_key_set(dcid: &[u8], side: Side) -> PacketKeySet {
-  let key_set = initial_suite().keys(dcid, side.tls_side(), Version::V1);
-  PacketKeySet::from_rustls(key_set)
+pub fn initial_key_set(dcid: &[u8], side: Side) -> Result<PacketKeySet> {
+  let key_set = initial_suite()?.keys(dcid, side.tls_side(), Version::V1);
+  Ok(PacketKeySet::from_rustls(key_set))
 }
 
 /// Converts a rustls key change into packet keys.

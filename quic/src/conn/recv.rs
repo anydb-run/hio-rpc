@@ -123,7 +123,7 @@ impl Conn {
     scratch: &mut Vec<u8>,
   ) -> Option<Self> {
     let dcid = meta.dcid(data);
-    let initial = initial_key_set(dcid, Side::Server);
+    let initial = initial_key_set(dcid, Side::Server).ok()?;
     let opened = try_decrypt(
       scratch,
       &data[..meta.end],
@@ -283,7 +283,7 @@ impl Conn {
     self.peer_cid = scid.to_vec();
     self.initial_token = token.to_vec();
     self.key_li = from_fn(|_| None);
-    self.key_li[SPACE_INITIAL] = Some(initial_key_set(&self.peer_cid, self.side));
+    self.key_li[SPACE_INITIAL] = Some(initial_key_set(&self.peer_cid, self.side)?);
     self.next_key = None;
     self.next_pn = [0; SPACE_CNT];
     self.crypto_sent = [0; SPACE_CNT];
