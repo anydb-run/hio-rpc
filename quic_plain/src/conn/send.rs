@@ -28,6 +28,34 @@ const INIT_RETRY_BASE: Duration = Duration::from_millis(25);
 /// Interval between proactive `CONNECTION_CLOSE` retransmissions during close drain.
 const CLOSE_RETRY_INTERVAL: Duration = Duration::from_millis(25);
 
+/// Shared mutable transmit pass context passed from `EndpointInner::drive_timers_and_tx`.
+pub(crate) struct TxCtx<'a> {
+  pub(crate) now: Instant,
+  pub(crate) protect: &'a PlainProtect,
+  pub(crate) mark_drain: bool,
+  pub(crate) pool: &'a mut PacketPool,
+  pub(crate) scratch: &'a mut TxScratch,
+  pub(crate) out: &'a mut VecDeque<(SocketAddr, Vec<u8>)>,
+}
+
+/// Reusable scratch buffers held by the endpoint transmit loop to avoid per-packet
+/// payload and control-frame scratch heap allocations in `emit_short`.
+pub(crate) struct TxScratch {
+  pub(crate) payload: Vec<u8>,
+  pub(crate) ctrl_tmp: Vec<u8>,
+  pub(crate) record: Vec<Frame>,
+}
+
+impl TxScratch {
+  pub(crate) fn new() -> Self {
+    Self {
+      payload: Vec::with_capacity(1400),
+      ctrl_tmp: Vec::with_capacity(64),
+      record: Vec::with_capacity(8),
+    }
+  }
+}
+
 impl ConnState {
   /// Drives handshake, idle, close-drain, and RFC 9002 recovery timers.
   pub(crate) fn on_timeout(&mut self, now: Instant) {
@@ -118,48 +146,47 @@ impl ConnState {
     earliest
   }
 
-  /// Emits pending datagrams into `out`, returning `true` if more work remains.
-  pub(crate) fn poll_transmit(
-    &mut self,
-    now: Instant,
-    protect: &PlainProtect,
-    mark_drain: bool,
-    pool: &mut PacketPool,
-    out: &mut VecDeque<(SocketAddr, Vec<u8>)>,
-  ) -> bool {
+  /// Emits pending datagrams into `ctx.out`, returning `true` if more work remains.
+  pub(crate) fn poll_transmit(&mut self, ctx: &mut TxCtx<'_>) -> bool {
     match self.phase {
       ConnPhase::Closed => false,
       ConnPhase::Closing => {
         if !self.close_sent
           && let Some(frame) = self.close_frame.clone()
-          && let Some(pkt) = self.encode_close_packet(protect, mark_drain, &frame, pool)
+          && let Some(pkt) = self.encode_close_packet(
+            ctx.protect,
+            ctx.mark_drain,
+            &frame,
+            ctx.pool,
+            &mut ctx.scratch.payload,
+          )
         {
           self.close_sent = true;
-          self.last_close_sent = Some(now);
-          out.push_back((self.peer_addr, pkt));
+          self.last_close_sent = Some(ctx.now);
+          ctx.out.push_back((self.peer_addr, pkt));
           self.ready_notify.wake_all();
         }
         false
       }
       ConnPhase::Handshaking => {
         if self.initial_pending {
-          self.emit_initial(now, protect, pool, out);
+          self.emit_initial(ctx.now, ctx.protect, ctx.pool, ctx.out);
         }
         false
       }
       ConnPhase::Established => {
         if self.is_server && self.initial_pending {
-          self.emit_initial(now, protect, pool, out);
+          self.emit_initial(ctx.now, ctx.protect, ctx.pool, ctx.out);
         }
         let mut hit_burst = false;
         for _ in 0..BURST {
           hit_burst = false;
-          if !self.emit_short(now, protect, mark_drain, pool, out) {
+          if !self.emit_short(ctx) {
             break;
           }
           hit_burst = true;
         }
-        hit_burst && self.has_send_work(now)
+        hit_burst && self.has_send_work(ctx.now)
       }
     }
   }
@@ -218,11 +245,12 @@ impl ConnState {
     mark_drain: bool,
     frame: &Frame,
     pool: &mut PacketPool,
+    payload: &mut Vec<u8>,
   ) -> Option<Vec<u8>> {
     let pn = self.next_pn[SPACE_DATA];
     let width = pn_len(pn, self.recovery.space[SPACE_DATA].largest_acked);
-    let mut payload = Vec::with_capacity(32);
-    frame.encode(&mut payload);
+    payload.clear();
+    frame.encode(payload);
     let mut cfg = EncodeCfg {
       kind: PacketKind::Short,
       dcid: &self.peer_dcid,
@@ -235,7 +263,7 @@ impl ConnState {
     let hlen = header_len(&cfg);
     cfg.pad_to = hlen + 4 + SAMPLE_LEN;
     let mut pkt = pool.take(cfg.pad_to.max(hlen + payload.len().max(MIN_PAYLOAD)) + 8);
-    if encode_with(protect, protect, mark_drain, &cfg, &payload, &mut pkt).is_err() {
+    if encode_with(protect, protect, mark_drain, &cfg, payload, &mut pkt).is_err() {
       pool.put(pkt);
       return None;
     }
@@ -244,73 +272,53 @@ impl ConnState {
   }
 
   /// Packs and emits one 1-RTT short-header packet, returning `true` if emitted.
-  fn emit_short(
-    &mut self,
-    now: Instant,
-    protect: &PlainProtect,
-    mark_drain: bool,
-    pool: &mut PacketPool,
-    out: &mut VecDeque<(SocketAddr, Vec<u8>)>,
-  ) -> bool {
+  fn emit_short(&mut self, ctx: &mut TxCtx<'_>) -> bool {
     let pn = self.next_pn[SPACE_DATA];
     let width = pn_len(pn, self.recovery.space[SPACE_DATA].largest_acked);
     let hlen = 1 + self.peer_dcid.len() + width;
-    let tag_len = protect.mode.tag_len();
+    let tag_len = ctx.protect.mode.tag_len();
     let max_udp = self.cfg.max_udp.max(hlen + tag_len + 64);
     let cap = max_udp.saturating_sub(hlen + tag_len);
 
-    let mut payload = Vec::with_capacity(cap.min(1400));
-    let mut record = Vec::new();
+    ctx.scratch.payload.clear();
+    ctx.scratch.record.clear();
     let mut ack_eliciting = false;
 
     let other_work = !self.probe_li[SPACE_DATA].is_empty()
       || !self.retry_li[SPACE_DATA].is_empty()
       || !self.ctrl_li.is_empty()
       || !self.send_ready.is_empty();
-    let ack_due = self.ack_pending[SPACE_DATA] && self.ack_deadline.is_some_and(|d| d <= now);
+    let ack_due = self.ack_pending[SPACE_DATA] && self.ack_deadline.is_some_and(|d| d <= ctx.now);
     if (ack_due || (self.ack_pending[SPACE_DATA] && other_work))
-      && let Some(ack) = take_ack_frame(self, now, SPACE_DATA)
+      && let Some(ack) = take_ack_frame(self, ctx.now, SPACE_DATA)
     {
-      ack.encode(&mut payload);
+      ack.encode(&mut ctx.scratch.payload);
     }
 
     // PTO probes bypass the congestion window so loss recovery cannot deadlock.
     let mut probe_q = mem::take(&mut self.probe_li[SPACE_DATA]);
-    self.pack_frame_queue(
-      &mut probe_q,
-      cap,
-      &mut payload,
-      &mut record,
-      &mut ack_eliciting,
-    );
+    self.pack_frame_queue(&mut probe_q, cap, ctx.scratch, &mut ack_eliciting);
     self.probe_li[SPACE_DATA] = probe_q;
 
-    let cwnd_ok = self.recovery.send_allowed(now, max_udp as u64);
+    let cwnd_ok = self.recovery.send_allowed(ctx.now, max_udp as u64);
     if cwnd_ok {
       let mut retry_q = mem::take(&mut self.retry_li[SPACE_DATA]);
-      self.pack_frame_queue(
-        &mut retry_q,
-        cap,
-        &mut payload,
-        &mut record,
-        &mut ack_eliciting,
-      );
+      self.pack_frame_queue(&mut retry_q, cap, ctx.scratch, &mut ack_eliciting);
       self.retry_li[SPACE_DATA] = retry_q;
 
       let mut ctrl_q = mem::take(&mut self.ctrl_li);
-      self.pack_frame_queue(
-        &mut ctrl_q,
-        cap,
-        &mut payload,
-        &mut record,
-        &mut ack_eliciting,
-      );
+      self.pack_frame_queue(&mut ctrl_q, cap, ctx.scratch, &mut ack_eliciting);
       self.ctrl_li = ctrl_q;
 
-      self.pack_new_streams(cap, &mut payload, &mut record, &mut ack_eliciting);
+      self.pack_new_streams(
+        cap,
+        &mut ctx.scratch.payload,
+        &mut ctx.scratch.record,
+        &mut ack_eliciting,
+      );
     }
 
-    if payload.is_empty() {
+    if ctx.scratch.payload.is_empty() {
       return false;
     }
 
@@ -324,26 +332,45 @@ impl ConnState {
       pad_to: 0,
     };
     cfg.pad_to = header_len(&cfg) + 4 + SAMPLE_LEN;
-    let mut pkt = pool.take(cfg.pad_to.max(hlen + payload.len().max(MIN_PAYLOAD)) + tag_len);
-    if encode_with(protect, protect, mark_drain, &cfg, &payload, &mut pkt).is_err() {
-      pool.put(pkt);
+    let mut pkt = ctx.pool.take(
+      cfg
+        .pad_to
+        .max(hlen + ctx.scratch.payload.len().max(MIN_PAYLOAD))
+        + tag_len,
+    );
+    if encode_with(
+      ctx.protect,
+      ctx.protect,
+      ctx.mark_drain,
+      &cfg,
+      &ctx.scratch.payload,
+      &mut pkt,
+    )
+    .is_err()
+    {
+      ctx.pool.put(pkt);
       return false;
     }
     self.next_pn[SPACE_DATA] += 1;
     let size = pkt.len() as u64;
+    let frame_li = if ctx.scratch.record.is_empty() {
+      Vec::new()
+    } else {
+      mem::take(&mut ctx.scratch.record)
+    };
     self.recovery.on_sent(
-      now,
+      ctx.now,
       SPACE_DATA,
       SentPacket {
         pn,
-        time: now,
+        time: ctx.now,
         size,
         ack_eliciting,
         in_flight: ack_eliciting,
-        frame_li: record,
+        frame_li,
       },
     );
-    out.push_back((self.peer_addr, pkt));
+    ctx.out.push_back((self.peer_addr, pkt));
     true
   }
 
@@ -352,13 +379,12 @@ impl ConnState {
     &mut self,
     queue: &mut VecDeque<Frame>,
     cap: usize,
-    payload: &mut Vec<u8>,
-    record: &mut Vec<Frame>,
+    scratch: &mut TxScratch,
     ack_eliciting: &mut bool,
   ) {
     let mut deferred = VecDeque::new();
     while let Some(frame) = queue.pop_front() {
-      let room = cap.saturating_sub(payload.len());
+      let room = cap.saturating_sub(scratch.payload.len());
       if room == 0 {
         deferred.push_back(frame);
         break;
@@ -396,8 +422,8 @@ impl ConnState {
           let send_fin = fin && take == avail;
           let buf_start = (start.saturating_sub(st.send.base)) as usize;
           let slice = &st.send.buf[buf_start..buf_start + take];
-          frame::encode_stream(payload, id, start, send_fin, slice);
-          record.push(Frame::StreamRef {
+          frame::encode_stream(&mut scratch.payload, id, start, send_fin, slice);
+          scratch.record.push(Frame::StreamRef {
             id,
             offset: start,
             len: take as u64,
@@ -415,28 +441,28 @@ impl ConnState {
           }
         }
         other => {
-          let mut tmp = Vec::with_capacity(32);
-          other.encode(&mut tmp);
-          if tmp.len() > room {
-            if payload.is_empty() {
-              payload.extend_from_slice(&tmp);
+          scratch.ctrl_tmp.clear();
+          other.encode(&mut scratch.ctrl_tmp);
+          if scratch.ctrl_tmp.len() > room {
+            if scratch.payload.is_empty() {
+              scratch.payload.extend_from_slice(&scratch.ctrl_tmp);
               if other.ack_eliciting() {
                 *ack_eliciting = true;
               }
               if other.retransmittable() {
-                record.push(other);
+                scratch.record.push(other);
               }
               break;
             }
             deferred.push_back(other);
             continue;
           }
-          payload.extend_from_slice(&tmp);
+          scratch.payload.extend_from_slice(&scratch.ctrl_tmp);
           if other.ack_eliciting() {
             *ack_eliciting = true;
           }
           if other.retransmittable() {
-            record.push(other);
+            scratch.record.push(other);
           }
         }
       }
@@ -467,6 +493,7 @@ impl ConnState {
       };
       visited += 1;
       let mut requeue = false;
+      let mut conn_blocked = false;
       let mut emit_blocked_stream = None;
       let mut emit_blocked_conn = None;
       if let Some(st) = self.stream_map.get_mut(&id) {
@@ -477,14 +504,21 @@ impl ConnState {
           let max_payload = (room - STREAM_HEAD_MAX) as u64;
           let allow = max_by_stream.min(max_by_conn).min(max_payload) as usize;
           if allow == 0 && st.send.pending() > 0 {
-            if max_by_stream == 0 && st.send.blocked_at != Some(st.send.max_data) {
-              st.send.blocked_at = Some(st.send.max_data);
-              emit_blocked_stream = Some(st.send.max_data);
-            } else if max_by_conn == 0 && self.conn_blocked_at != Some(self.conn_send_max) {
-              self.conn_blocked_at = Some(self.conn_send_max);
-              emit_blocked_conn = Some(self.conn_send_max);
+            if max_by_stream == 0 {
+              if st.send.blocked_at != Some(st.send.max_data) {
+                st.send.blocked_at = Some(st.send.max_data);
+                emit_blocked_stream = Some(st.send.max_data);
+              }
+            } else if max_by_conn == 0 {
+              if self.conn_blocked_at != Some(self.conn_send_max) {
+                self.conn_blocked_at = Some(self.conn_send_max);
+                emit_blocked_conn = Some(self.conn_send_max);
+              }
+              st.send.queued = true;
+              conn_blocked = true;
+            } else {
+              requeue = true;
             }
-            requeue = true;
           } else if let Some((off, len, fin)) = st.send.take(allow) {
             let buf_start = (off.saturating_sub(st.send.base)) as usize;
             let slice = &st.send.buf[buf_start..buf_start + len];
@@ -511,7 +545,9 @@ impl ConnState {
       if let Some(limit) = emit_blocked_conn {
         self.ctrl_li.push_back(Frame::DataBlocked(limit));
       }
-      if requeue {
+      if conn_blocked {
+        self.conn_blocked_streams.push_back(id);
+      } else if requeue {
         self.queue_send(id);
       }
     }

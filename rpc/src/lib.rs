@@ -22,8 +22,8 @@ pub use conn::{RpcConn, RpcStream};
 pub use ctx::{CallBudget, CallCtx};
 pub use error::{ERR_CANCELED, ERR_DEADLINE_EXCEEDED, ERR_OVERLOADED, RpcErr, RpcResult};
 pub use frame::{
-  FRAME_VER, MsgKind, RpcFrame, read_frame, read_frame_limited, read_rpc_frame,
-  read_rpc_frame_limited, write_frame, write_rpc_frame,
+  FRAME_VER, MsgKind, RpcFrame, RpcFrameHead, read_frame, read_frame_limited, read_rpc_frame,
+  read_rpc_frame_head, read_rpc_frame_limited, write_frame, write_rpc_frame,
 };
 pub use hio_sync::{AbortFut, AbortSource, AbortToken};
 pub use idem::{

@@ -1,7 +1,7 @@
 //! Receive reassembly compaction must stay amortised: consuming a window in
 //! small reads may move each buffered byte only a constant number of times.
 
-use hio_quic_core::stream::Assembler;
+use hio_quic_core::{error::Error, stream::Assembler};
 
 /// Flow-control window used by the scenario.
 const WINDOW: usize = 256 * 1024;
@@ -44,4 +44,67 @@ fn small_reads_compact_amortised_constant() {
     peak <= 2 * WINDOW,
     "buffered {peak} bytes for a {WINDOW}-byte window"
   );
+}
+
+#[test]
+fn rl2_03_sparse_oob_allocates_only_received_bytes_and_merges_cleanly() {
+  let mut asm = Assembler::default();
+  // 1-byte OOB frame at end of 256 KiB window must not preallocate the 256 KiB gap.
+  asm.insert(WINDOW as u64 - 1, &[0xAB], false).unwrap();
+  assert!(asm.buf_len() <= 64, "buf_len was {}", asm.buf_len());
+  assert_eq!(asm.readable(), 0);
+
+  // Overlaps and adjacent out-of-order chunks merge cleanly and reject inconsistent FIN.
+  asm.insert(10, b"0123456789", false).unwrap();
+  asm.insert(15, b"56789ABCDE", false).unwrap();
+  asm.insert(5, b"VWXYZ01", false).unwrap();
+  assert_eq!(asm.buf_len(), 1 + 20);
+  assert!(matches!(asm.insert(20, b"", true), Err(Error::FinalSize)));
+
+  // Fill the missing prefixes and verify contiguous byte-exact read + FIN completion.
+  let mut prefix = vec![0_u8; WINDOW - 1];
+  for (i, b) in prefix.iter_mut().enumerate() {
+    *b = (i & 0xFF) as u8;
+  }
+  prefix[5..25].copy_from_slice(b"VWXYZ0123456789ABCDE");
+  asm.insert(0, &prefix, false).unwrap();
+  asm.insert(WINDOW as u64, &[], true).unwrap();
+
+  let mut got = Vec::with_capacity(WINDOW);
+  let mut scratch = [0_u8; 4096];
+  loop {
+    let n = asm.read(&mut scratch);
+    if n == 0 {
+      break;
+    }
+    got.extend_from_slice(&scratch[..n]);
+  }
+  assert_eq!(got.len(), WINDOW);
+  assert_eq!(&got[..WINDOW - 1], &prefix[..]);
+  assert_eq!(got[WINDOW - 1], 0xAB);
+  assert!(asm.complete());
+  assert_eq!(asm.buf_len(), 0);
+}
+
+#[test]
+fn rl2_03_repeated_oob_peaks_drop_memory_to_zero() {
+  let mut asm = Assembler::default();
+  let mut off = 0_u64;
+  let mut buf = [0_u8; 128];
+  for round in 0..1_000_u64 {
+    let tail_off = off + 64 * 1024;
+    asm.insert(tail_off, &[round as u8; 8], false).unwrap();
+    assert_eq!(asm.buf_len(), 8);
+    let head = vec![0x11_u8; 64 * 1024];
+    asm.insert(off, &head, false).unwrap();
+    let mut read = 0;
+    while read < 64 * 1024 + 8 {
+      let n = asm.read(&mut buf);
+      assert!(n > 0);
+      read += n;
+    }
+    assert_eq!(asm.buf_len(), 0);
+    assert_eq!(asm.readable(), 0);
+    off = tail_off + 8;
+  }
 }

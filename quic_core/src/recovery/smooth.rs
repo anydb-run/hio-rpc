@@ -56,7 +56,7 @@ impl DelayFilter {
     }
   }
 
-  fn note(&mut self, now_us: u64, value_us: u32) -> (u32, u32) {
+  fn note(&mut self, now_us: u64, value_us: u32) -> (Option<u32>, Option<u32>) {
     let now_ms = now_us / 1_000;
     self.cur_ring[self.cur_pos] = value_us;
     self.cur_stamp_ms[self.cur_pos] = now_ms;
@@ -83,28 +83,26 @@ impl DelayFilter {
     (current, base)
   }
 
-  fn cur_min(&self, now_ms: u64) -> u32 {
+  fn cur_min(&self, now_ms: u64) -> Option<u32> {
     let ttl_ms = CUR_SAMPLE_TTL_US / 1_000;
     self
       .cur_ring
       .iter()
       .zip(self.cur_stamp_ms.iter())
-      .filter(|&(_, &stamp_ms)| now_ms.saturating_sub(stamp_ms) < ttl_ms)
+      .filter(|&(&value, &stamp_ms)| value != u32::MAX && now_ms.saturating_sub(stamp_ms) < ttl_ms)
       .map(|(&value, _)| value)
       .min()
-      .unwrap_or(u32::MAX)
   }
 
-  fn base_min(&self, now_ms: u64) -> u32 {
+  fn base_min(&self, now_ms: u64) -> Option<u32> {
     let ttl_ms = BASE_SLOT_TTL_US / 1_000;
     self
       .base_ring
       .iter()
       .zip(self.base_stamp_ms.iter())
-      .filter(|&(_, &stamp_ms)| now_ms.saturating_sub(stamp_ms) < ttl_ms)
+      .filter(|&(&value, &stamp_ms)| value != u32::MAX && now_ms.saturating_sub(stamp_ms) < ttl_ms)
       .map(|(&value, _)| value)
       .min()
-      .unwrap_or(u32::MAX)
   }
 }
 
@@ -178,9 +176,19 @@ impl BulkSmooth {
     }
 
     let probing = self.check_probe(now_us);
-    let value_us = u32::try_from(micro(sample.rtt)).unwrap_or(u32::MAX - 1);
-    let (current_us, base_us) = self.filter.note(now_us, value_us);
-    self.filter.sample_stamp_us = now_us;
+    let rtt_us = micro(sample.rtt);
+    let (current_us, base_us) = if rtt_us > 0 {
+      let value_us = u32::try_from(rtt_us).unwrap_or(u32::MAX - 1);
+      self.filter.sample_stamp_us = now_us;
+      self.filter.note(now_us, value_us)
+    } else {
+      let now_ms = now_us / 1_000;
+      (self.filter.cur_min(now_ms), self.filter.base_min(now_ms))
+    };
+    let (Some(current_us), Some(base_us)) = (current_us, base_us) else {
+      self.finish();
+      return;
+    };
     let queuing_us = current_us.saturating_sub(base_us);
     self.queue_delay_us = queuing_us;
     self.core.min_rtt = Some(Duration::from_micros(u64::from(base_us)));

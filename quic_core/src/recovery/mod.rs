@@ -371,9 +371,12 @@ impl Recovery {
         lost: Vec::new(),
       };
     };
+    let prev_largest = self.space[space].largest_acked;
     let mut acked_byte = 0_u64;
     let mut acked_frame = Vec::new();
-    let mut sample: Option<(u64, Instant)> = None;
+    let mut largest_sent_at: Option<Instant> = None;
+    let mut any_ack_eliciting = false;
+    let mut latest_ae: Option<(u64, Instant)> = None;
     let mut newly_acked = false;
     let mut rate_sample = RateSample::default();
     let ack_now_ns = self.rel_ns(now);
@@ -393,6 +396,9 @@ impl Recovery {
             continue;
           };
           newly_acked = true;
+          if pn == largest {
+            largest_sent_at = Some(pkt.time);
+          }
           if pkt.in_flight {
             acked_byte = acked_byte.saturating_add(pkt.size);
             self.inflight_byte = self.inflight_byte.saturating_sub(pkt.size);
@@ -410,8 +416,11 @@ impl Recovery {
               );
             }
           }
-          if pkt.ack_eliciting && sample.is_none_or(|(best, _)| pn > best) {
-            sample = Some((pn, pkt.time));
+          if pkt.ack_eliciting {
+            any_ack_eliciting = true;
+            if latest_ae.is_none_or(|(best, _)| pn > best) {
+              latest_ae = Some((pn, pkt.time));
+            }
           }
           acked_frame.extend(pkt.frame_li);
         }
@@ -424,19 +433,27 @@ impl Recovery {
     } else {
       Duration::ZERO
     };
-    if let Some((_, sent_at)) = sample {
-      let latest = now.saturating_duration_since(sent_at);
+    // RFC 9002 §5.1: sample RTT only when the largest acknowledged packet is newly
+    // acknowledged and at least one newly acknowledged packet is ack-eliciting.
+    let rtt_sample = if prev_largest.is_none_or(|old| largest > old) && any_ack_eliciting {
+      largest_sent_at.map(|sent_at| now.saturating_duration_since(sent_at))
+    } else {
+      None
+    };
+    if let Some(latest) = rtt_sample {
       self.rtt.on_sample(latest, delay, self.max_ack_delay);
     }
     if newly_acked {
       self.pto_count = 0;
       self.rate_est.finalize_sample(&mut rate_sample);
-      let sent_at = sample.map_or(now, |(_, sent_at)| sent_at);
+      let sent_at = largest_sent_at
+        .or_else(|| latest_ae.map(|(_, t)| t))
+        .unwrap_or(now);
       let ack_sample = AckSample {
         now,
         sent_at,
         acked_byte,
-        rtt: self.rtt.latest,
+        rtt: rtt_sample.unwrap_or(Duration::ZERO),
         ack_delay: delay,
         delivered: self.rate_est.delivered(),
         delivered_time: now,
@@ -475,7 +492,7 @@ impl Recovery {
       let loss = &mut self.space[space];
       loss.removed.clear();
       for (pn, pkt) in loss.sent.range(..largest_acked) {
-        let packet_lost = *pn + PACKET_THRESHOLD <= largest_acked;
+        let packet_lost = *pn <= largest_acked.saturating_sub(PACKET_THRESHOLD);
         let time_lost = lost_before.is_some_and(|before| pkt.time <= before);
         if packet_lost || time_lost {
           loss.removed.push(*pn);

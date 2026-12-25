@@ -22,6 +22,7 @@ use hio_quic_core::{
 };
 use ihash::{HashMap, HashMapExt};
 pub(crate) use recv::ShortPkt;
+pub(crate) use send::{TxCtx, TxScratch};
 
 use crate::{
   protect::PlainMode,
@@ -30,6 +31,8 @@ use crate::{
 
 /// Default UDP payload ceiling for plaintext QUIC packets.
 pub(crate) const DEFAULT_MAX_UDP: usize = 1400;
+/// Default maximum active/draining connections accepted by a server endpoint.
+pub(crate) const DEFAULT_MAX_CONN: usize = 1 << 14;
 /// Minimal 1-byte marker sent in an Initial handshake packet.
 pub(crate) const HELLO_MAGIC: u8 = 0x50;
 /// Legacy hello format version carrying no transport parameters.
@@ -78,6 +81,8 @@ pub struct PlainCfg {
   pub max_ack_delay: Duration,
   /// Drain window kept after sending `CONNECTION_CLOSE`.
   pub close_drain: Duration,
+  /// Maximum concurrent connections tracked by a server endpoint.
+  pub max_conn: usize,
   /// Congestion control strategy for connections on this endpoint.
   pub cc_mode: CcMode,
 }
@@ -96,6 +101,7 @@ impl PlainCfg {
       max_streams_bidi: DEFAULT_MAX_STREAMS_BIDI,
       max_ack_delay: DEFAULT_MAX_ACK_DELAY,
       close_drain: DEFAULT_CLOSE_DRAIN,
+      max_conn: DEFAULT_MAX_CONN,
       cc_mode: CcMode::IntraDcCubic,
     }
   }
@@ -151,6 +157,12 @@ impl PlainCfg {
   /// Sets the close drain duration after sending `CONNECTION_CLOSE`.
   pub fn with_close_drain(mut self, close_drain: Duration) -> Self {
     self.close_drain = close_drain;
+    self
+  }
+
+  /// Sets the maximum concurrent connections accepted by this endpoint.
+  pub fn with_max_conn(mut self, max_conn: usize) -> Self {
+    self.max_conn = max_conn.max(1);
     self
   }
 
@@ -358,6 +370,7 @@ pub(crate) struct ConnState {
   pub(crate) reclaimed_client: ReclaimedStreams,
   pub(crate) reclaimed_server: ReclaimedStreams,
   pub(crate) send_ready: VecDeque<u64>,
+  pub(crate) conn_blocked_streams: VecDeque<u64>,
   pub(crate) accept_q: VecDeque<u64>,
   pub(crate) accept_notify: Rc<WaitNotify>,
   pub(crate) ready_notify: Rc<WaitNotify>,
@@ -429,6 +442,7 @@ impl ConnState {
       reclaimed_client: ReclaimedStreams::default(),
       reclaimed_server: ReclaimedStreams::default(),
       send_ready: VecDeque::new(),
+      conn_blocked_streams: VecDeque::new(),
       accept_q: VecDeque::new(),
       accept_notify: Rc::new(WaitNotify::default()),
       ready_notify: Rc::new(WaitNotify::default()),

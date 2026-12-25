@@ -16,7 +16,7 @@ use crate::{
   conn::{RpcConn, RpcStream},
   ctx::CallBudget,
   error::{ERR_CANCELED, ERR_DEADLINE_EXCEEDED, ERR_OVERLOADED, RpcErr, RpcResult},
-  frame::{MsgKind, RpcFrame, read_rpc_frame, write_rpc_frame},
+  frame::{MsgKind, RpcFrame, read_rpc_frame, write_rpc_frame, write_rpc_frame_parts},
 };
 
 /// Bounded wait for sending a best-effort out-of-band cancel frame.
@@ -261,7 +261,10 @@ impl<C: RpcConn> ConnRpcClient<C> {
       }
       _ => raced,
     };
-    if matches!(final_res, Err(RpcErr::Timeout | RpcErr::Canceled)) {
+    if matches!(final_res, Err(RpcErr::Canceled))
+      && !self.is_closed()
+      && self.conn.telemetry().cwnd_avail > 0
+    {
       let _ = timeout(
         CANCEL_SEND_TIMEOUT,
         self.cancel_stream(service_id, method_id, target_stream_id),
@@ -350,12 +353,7 @@ impl<C: RpcConn> ConnRpcClient<C> {
     service_id: u32,
     method_id: u32,
   ) -> RpcResult<()> {
-    write_rpc_frame(
-      stream,
-      &RpcFrame::new(MsgKind::Cancel, service_id, method_id, Vec::new()),
-      true,
-    )
-    .await
+    write_rpc_frame_parts(stream, MsgKind::Cancel, service_id, method_id, &[], true).await
   }
 
   /// Sends an out-of-band cancellation frame targeting `target_stream_id`.
@@ -366,14 +364,13 @@ impl<C: RpcConn> ConnRpcClient<C> {
     target_stream_id: u64,
   ) -> RpcResult<()> {
     let mut stream = self.open_stream()?;
-    write_rpc_frame(
+    let payload = target_stream_id.to_le_bytes();
+    write_rpc_frame_parts(
       &mut stream,
-      &RpcFrame::new(
-        MsgKind::Cancel,
-        service_id,
-        method_id,
-        target_stream_id.to_le_bytes().to_vec(),
-      ),
+      MsgKind::Cancel,
+      service_id,
+      method_id,
+      &payload,
       true,
     )
     .await

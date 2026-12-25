@@ -27,6 +27,8 @@ const FLAG_IDEM: u8 = 0x04;
 const KNOWN_FLAGS: u8 = FLAG_TIMEOUT | FLAG_HLC | FLAG_IDEM;
 /// Fixed header prefix size in bytes (`ver + kind + flags + err_code + service_id + method_id + payload_len`).
 const FIXED_HEAD_LEN: usize = 1 + 1 + 1 + 2 + 4 + 4 + 4;
+/// Maximum wire header size including all optional 64-bit metadata slots.
+const MAX_HEAD_LEN: usize = FIXED_HEAD_LEN + 24;
 /// Maximum allowed single RPC payload size (16 MiB).
 const MAX_PAYLOAD_LEN: usize = 16 * 1024 * 1024;
 
@@ -68,6 +70,44 @@ impl MsgKind {
       5 => Some(Self::RespErr),
       6 => Some(Self::Cancel),
       _ => None,
+    }
+  }
+}
+
+/// Decoded RPC frame header parsed before allocating or reading payload bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RpcFrameHead {
+  /// Message kind.
+  pub kind: MsgKind,
+  /// Logical service identifier.
+  pub service_id: u32,
+  /// Logical method identifier inside the service.
+  pub method_id: u32,
+  /// Status/error code (`0` for success).
+  pub err_code: u16,
+  /// Optional relative remaining timeout budget in milliseconds (`Some(0)` means expired).
+  pub timeout_ms: Option<u64>,
+  /// Optional HLC physical timestamp slot in milliseconds.
+  pub hlc_ms: Option<u64>,
+  /// Optional caller-supplied idempotency key for mutating operations.
+  pub idem_key: Option<u64>,
+  /// Declared payload length in bytes.
+  pub payload_len: usize,
+}
+
+impl RpcFrameHead {
+  /// Combines this decoded header with its `payload` into an [`RpcFrame`].
+  #[inline]
+  pub fn into_frame(self, payload: Vec<u8>) -> RpcFrame {
+    RpcFrame {
+      kind: self.kind,
+      service_id: self.service_id,
+      method_id: self.method_id,
+      err_code: self.err_code,
+      timeout_ms: self.timeout_ms,
+      hlc_ms: self.hlc_ms,
+      idem_key: self.idem_key,
+      payload,
     }
   }
 }
@@ -137,59 +177,112 @@ impl RpcFrame {
     self
   }
 
+  /// Encodes the frame header into stack array `buf`, returning encoded header length.
+  pub(crate) fn encode_head_slice(
+    &self,
+    payload_len: usize,
+    buf: &mut [u8; MAX_HEAD_LEN],
+  ) -> RpcResult<usize> {
+    encode_head_parts(
+      &RpcFrameHead {
+        kind: self.kind,
+        service_id: self.service_id,
+        method_id: self.method_id,
+        err_code: self.err_code,
+        timeout_ms: self.timeout_ms,
+        hlc_ms: self.hlc_ms,
+        idem_key: self.idem_key,
+        payload_len,
+      },
+      buf,
+    )
+  }
+
   /// Encodes this frame into a contiguous little-endian wire buffer.
   pub fn encode(&self) -> RpcResult<Vec<u8>> {
-    if self.payload.len() > MAX_PAYLOAD_LEN {
-      return Err(RpcErr::Codec(Box::from("rpc payload exceeds limit")));
-    }
-    let mut flags = 0_u8;
-    let mut extra = 0_usize;
-    if self.timeout_ms.is_some() {
-      flags |= FLAG_TIMEOUT;
-      extra += 8;
-    }
-    if self.hlc_ms.is_some() {
-      flags |= FLAG_HLC;
-      extra += 8;
-    }
-    if self.idem_key.is_some() {
-      flags |= FLAG_IDEM;
-      extra += 8;
-    }
-    let mut out = Vec::with_capacity(FIXED_HEAD_LEN + extra + self.payload.len());
-    out.push(FRAME_VER);
-    out.push(self.kind.code());
-    out.push(flags);
-    out.extend_from_slice(&self.err_code.to_le_bytes());
-    out.extend_from_slice(&self.service_id.to_le_bytes());
-    out.extend_from_slice(&self.method_id.to_le_bytes());
-    out.extend_from_slice(&(self.payload.len() as u32).to_le_bytes());
-    if let Some(t) = self.timeout_ms {
-      out.extend_from_slice(&t.to_le_bytes());
-    }
-    if let Some(h) = self.hlc_ms {
-      out.extend_from_slice(&h.to_le_bytes());
-    }
-    if let Some(k) = self.idem_key {
-      out.extend_from_slice(&k.to_le_bytes());
-    }
+    let mut head = [0_u8; MAX_HEAD_LEN];
+    let head_len = self.encode_head_slice(self.payload.len(), &mut head)?;
+    let mut out = Vec::with_capacity(head_len + self.payload.len());
+    out.extend_from_slice(&head[..head_len]);
     out.extend_from_slice(&self.payload);
     Ok(out)
   }
 }
 
-/// Writes one RPC frame onto any [`RpcStream`].
+fn encode_head_parts(head: &RpcFrameHead, buf: &mut [u8; MAX_HEAD_LEN]) -> RpcResult<usize> {
+  if head.payload_len > MAX_PAYLOAD_LEN {
+    return Err(RpcErr::Codec(Box::from("rpc payload exceeds limit")));
+  }
+  let mut flags = 0_u8;
+  if head.timeout_ms.is_some() {
+    flags |= FLAG_TIMEOUT;
+  }
+  if head.hlc_ms.is_some() {
+    flags |= FLAG_HLC;
+  }
+  if head.idem_key.is_some() {
+    flags |= FLAG_IDEM;
+  }
+  buf[0] = FRAME_VER;
+  buf[1] = head.kind.code();
+  buf[2] = flags;
+  buf[3..5].copy_from_slice(&head.err_code.to_le_bytes());
+  buf[5..9].copy_from_slice(&head.service_id.to_le_bytes());
+  buf[9..13].copy_from_slice(&head.method_id.to_le_bytes());
+  buf[13..17].copy_from_slice(&(head.payload_len as u32).to_le_bytes());
+  let mut pos = FIXED_HEAD_LEN;
+  if let Some(t) = head.timeout_ms {
+    buf[pos..pos + 8].copy_from_slice(&t.to_le_bytes());
+    pos += 8;
+  }
+  if let Some(h) = head.hlc_ms {
+    buf[pos..pos + 8].copy_from_slice(&h.to_le_bytes());
+    pos += 8;
+  }
+  if let Some(k) = head.idem_key {
+    buf[pos..pos + 8].copy_from_slice(&k.to_le_bytes());
+    pos += 8;
+  }
+  Ok(pos)
+}
+
+/// Writes one RPC frame onto any [`RpcStream`] without copying `frame.payload`.
 pub async fn write_rpc_frame<S: RpcStream>(
   stream: &mut S,
   frame: &RpcFrame,
   finish: bool,
 ) -> RpcResult<()> {
-  let bytes = frame.encode()?;
-  if finish {
-    stream.send_and_finish(&bytes).await
-  } else {
-    stream.send(&bytes).await
-  }
+  let mut head = [0_u8; MAX_HEAD_LEN];
+  let head_len = frame.encode_head_slice(frame.payload.len(), &mut head)?;
+  stream
+    .send_pair(&head[..head_len], &frame.payload, finish)
+    .await
+}
+
+/// Writes an empty- or short-payload RPC frame from stack slices without heap allocation.
+pub(crate) async fn write_rpc_frame_parts<S: RpcStream>(
+  stream: &mut S,
+  kind: MsgKind,
+  service_id: u32,
+  method_id: u32,
+  payload: &[u8],
+  finish: bool,
+) -> RpcResult<()> {
+  let mut head = [0_u8; MAX_HEAD_LEN];
+  let head_len = encode_head_parts(
+    &RpcFrameHead {
+      kind,
+      service_id,
+      method_id,
+      err_code: 0,
+      timeout_ms: None,
+      hlc_ms: None,
+      idem_key: None,
+      payload_len: payload.len(),
+    },
+    &mut head,
+  )?;
+  stream.send_pair(&head[..head_len], payload, finish).await
 }
 
 /// Writes one RPC frame onto `stream`.
@@ -201,19 +294,18 @@ pub async fn write_frame<D: UdpDriver + 'static>(
   write_rpc_frame(stream, frame, finish).await
 }
 
-/// Reads the next RPC frame from any [`RpcStream`], rejecting payloads larger than `max_payload_bytes`.
-pub async fn read_rpc_frame_limited<S: RpcStream>(
+/// Reads only the RPC frame header into stack buffers (`0` heap allocations), validating
+/// version, kind, flags, and `payload_len <= max_payload_bytes`.
+pub async fn read_rpc_frame_head<S: RpcStream>(
   stream: &mut S,
   max_payload_bytes: usize,
-) -> RpcResult<Option<RpcFrame>> {
-  let first = stream.recv_chunk(1).await?;
-  if first.is_empty() {
+) -> RpcResult<Option<RpcFrameHead>> {
+  let mut head = [0_u8; FIXED_HEAD_LEN];
+  let n = stream.recv_chunk_into(&mut head[..1]).await?;
+  if n == 0 {
     return Ok(None);
   }
-  let mut head = Vec::with_capacity(FIXED_HEAD_LEN);
-  head.push(first[0]);
-  let rest = stream.recv_exact(FIXED_HEAD_LEN - 1).await?;
-  head.extend_from_slice(&rest);
+  stream.recv_exact_into(&mut head[1..]).await?;
 
   if head[0] != FRAME_VER {
     return Err(RpcErr::Codec(
@@ -236,37 +328,59 @@ pub async fn read_rpc_frame_limited<S: RpcStream>(
   if payload_len > cap {
     return Err(RpcErr::Codec(Box::from("rpc payload exceeds limit")));
   }
-  let timeout_ms = if flags & FLAG_TIMEOUT != 0 {
-    let b = stream.recv_exact(8).await?;
-    Some(u64::from_le_bytes([
-      b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
-    ]))
-  } else {
-    None
-  };
-  let hlc_ms = if flags & FLAG_HLC != 0 {
-    let b = stream.recv_exact(8).await?;
-    Some(u64::from_le_bytes([
-      b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
-    ]))
-  } else {
-    None
-  };
-  let idem_key = if flags & FLAG_IDEM != 0 {
-    let b = stream.recv_exact(8).await?;
-    Some(u64::from_le_bytes([
-      b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
-    ]))
-  } else {
-    None
-  };
-  let payload = if payload_len > 0 {
-    stream.recv_exact(payload_len).await?
-  } else {
-    Vec::new()
-  };
 
-  Ok(Some(RpcFrame {
+  let opt_cnt = usize::from(flags & FLAG_TIMEOUT != 0)
+    + usize::from(flags & FLAG_HLC != 0)
+    + usize::from(flags & FLAG_IDEM != 0);
+  let mut timeout_ms = None;
+  let mut hlc_ms = None;
+  let mut idem_key = None;
+  if opt_cnt > 0 {
+    let mut extra = [0_u8; 24];
+    let total = opt_cnt * 8;
+    stream.recv_exact_into(&mut extra[..total]).await?;
+    let mut pos = 0_usize;
+    if flags & FLAG_TIMEOUT != 0 {
+      timeout_ms = Some(u64::from_le_bytes([
+        extra[pos],
+        extra[pos + 1],
+        extra[pos + 2],
+        extra[pos + 3],
+        extra[pos + 4],
+        extra[pos + 5],
+        extra[pos + 6],
+        extra[pos + 7],
+      ]));
+      pos += 8;
+    }
+    if flags & FLAG_HLC != 0 {
+      hlc_ms = Some(u64::from_le_bytes([
+        extra[pos],
+        extra[pos + 1],
+        extra[pos + 2],
+        extra[pos + 3],
+        extra[pos + 4],
+        extra[pos + 5],
+        extra[pos + 6],
+        extra[pos + 7],
+      ]));
+      pos += 8;
+    }
+    if flags & FLAG_IDEM != 0 {
+      idem_key = Some(u64::from_le_bytes([
+        extra[pos],
+        extra[pos + 1],
+        extra[pos + 2],
+        extra[pos + 3],
+        extra[pos + 4],
+        extra[pos + 5],
+        extra[pos + 6],
+        extra[pos + 7],
+      ]));
+    }
+  }
+
+  Ok(Some(RpcFrameHead {
     kind,
     service_id,
     method_id,
@@ -274,8 +388,24 @@ pub async fn read_rpc_frame_limited<S: RpcStream>(
     timeout_ms,
     hlc_ms,
     idem_key,
-    payload,
+    payload_len,
   }))
+}
+
+/// Reads the next RPC frame from any [`RpcStream`], rejecting payloads larger than `max_payload_bytes`.
+pub async fn read_rpc_frame_limited<S: RpcStream>(
+  stream: &mut S,
+  max_payload_bytes: usize,
+) -> RpcResult<Option<RpcFrame>> {
+  let Some(head) = read_rpc_frame_head(stream, max_payload_bytes).await? else {
+    return Ok(None);
+  };
+  let payload = if head.payload_len > 0 {
+    stream.recv_exact(head.payload_len).await?
+  } else {
+    Vec::new()
+  };
+  Ok(Some(head.into_frame(payload)))
 }
 
 /// Reads the next RPC frame from any [`RpcStream`], or returns `Ok(None)` on clean EOF.

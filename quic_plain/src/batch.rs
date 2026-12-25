@@ -69,6 +69,8 @@ pub struct EndpointStats {
   pub tx_dropped_pkts: u64,
   /// Cumulative per-connection timer/transmit visits by the transmit loop.
   pub tx_conn_polls: u64,
+  /// Inbound Initial handshakes rejected due to reaching `max_conn`.
+  pub rx_conn_rejected: u64,
 }
 
 impl EndpointStats {

@@ -53,18 +53,19 @@ impl StreamKind {
   }
 }
 
-/// Received stream bytes as a contiguous buffer plus a received bitmap.
-///
-/// Bit `i` of `bitmap` is set when byte `base + i` arrived; `buf[..]` holds the
-/// bytes themselves with holes left as zero. A received window is bounded by
-/// flow control, so the buffer span stays small and no per-fragment structure
-/// or copy is needed.
+const MAX_CHUNK_MERGE_BYTES: usize = 64 * 1024;
+const SHRINK_HEAD_CAP_THRESHOLD: usize = 64 * 1024;
+
+/// Received stream bytes as a contiguous head buffer plus sparse non-overlapping
+/// out-of-order chunks, allocating only for bytes actually received.
 #[derive(Default)]
 pub struct Assembler {
-  /// Bytes from `base`, indexed by the same offsets as `bitmap`.
+  /// Contiguous unread bytes anchored at `base`.
   buf: Vec<u8>,
-  /// Bit `i` set when byte `base + i` arrived.
-  bitmap: Vec<u64>,
+  /// Sparse out-of-order byte chunks keyed by absolute start offset (`> base + buf.len()`).
+  chunks: BTreeMap<u64, Vec<u8>>,
+  /// Total bytes currently held across `chunks`.
+  chunk_bytes: usize,
   /// Absolute offset of `buf[0]`.
   base: u64,
   /// Highest offset ever received, used to validate a late final size.
@@ -102,125 +103,133 @@ impl Assembler {
     if end <= self.read_off || data.is_empty() {
       return Ok(());
     }
-    let start = offset.max(self.read_off);
-    // An empty assembler has no anchor worth keeping, so rebase it at the read
-    // cursor: a far out-of-order frame then never allocates the hole before it.
     if self.buf.is_empty() {
       self.base = self.read_off;
     }
-    let end_idx = (end - self.base) as usize;
-    if end_idx > self.buf.len() {
-      self.buf.resize(end_idx, 0);
-      self.bitmap.resize(end_idx.div_ceil(64), 0);
-    }
     self.recv_hi = self.recv_hi.max(end);
-    self.fill(
-      (start - self.base) as usize,
-      end_idx,
-      &data[(start - offset) as usize..],
-    );
+    let contig_end = self.base + self.buf.len() as u64;
+    if end <= contig_end {
+      return Ok(());
+    }
+    let start = offset.max(contig_end);
+    let slice = &data[(start - offset) as usize..];
+    if start == contig_end {
+      self.buf.extend_from_slice(slice);
+      self.promote_chunks();
+    } else {
+      self.insert_sparse(start, slice);
+    }
     Ok(())
   }
 
-  /// Copies the bytes of `[idx, end)` the bitmap still marks missing, then
-  /// marks the whole range received. `src[i]` is the byte at absolute
-  /// `base + idx + i`, so overlapping frames copy nothing for known bytes.
-  fn fill(&mut self, idx: usize, end: usize, src: &[u8]) {
-    let first = idx;
-    let mut idx = idx;
-    while idx < end {
-      let word = idx / 64;
-      let bit = idx % 64;
-      let avail = (end - idx).min(64 - bit);
-      let cur = self.bitmap[word];
-      let zeros = (cur >> bit).trailing_zeros() as usize;
-      if zeros == 0 {
-        // Leading bits already present: skip the whole set run in one step.
-        idx += ((cur >> bit).trailing_ones() as usize).min(avail);
-        continue;
+  /// Promotes any sparse chunks that have become contiguous with `self.buf`.
+  fn promote_chunks(&mut self) {
+    loop {
+      let contig_end = self.base + self.buf.len() as u64;
+      let Some((&chunk_off, _)) = self.chunks.first_key_value() else {
+        break;
+      };
+      if chunk_off > contig_end {
+        break;
       }
-      let run = zeros.min(avail);
-      let src_off = idx - first;
-      self.buf[idx..idx + run].copy_from_slice(&src[src_off..src_off + run]);
-      self.bitmap[word] |= (u64::MAX >> (64 - run)) << bit;
-      idx += run;
+      let Some(chunk) = self.chunks.remove(&chunk_off) else {
+        break;
+      };
+      self.chunk_bytes -= chunk.len();
+      let chunk_end = chunk_off + chunk.len() as u64;
+      if chunk_end > contig_end {
+        let skip = (contig_end - chunk_off) as usize;
+        self.buf.extend_from_slice(&chunk[skip..]);
+      }
     }
+  }
+
+  /// Inserts a strictly out-of-order range `[start, start + data.len())` into
+  /// non-overlapping `chunks` without allocating zero-filled holes.
+  fn insert_sparse(&mut self, mut start: u64, mut data: &[u8]) {
+    let end = start + data.len() as u64;
+    if let Some((&prev_off, prev_buf)) = self.chunks.range(..=start).next_back() {
+      let prev_end = prev_off + prev_buf.len() as u64;
+      if prev_end >= end {
+        return;
+      }
+      if prev_end > start {
+        let skip = (prev_end - start) as usize;
+        data = &data[skip..];
+        start = prev_end;
+      }
+    }
+
+    while start < end {
+      let next_overlap = self
+        .chunks
+        .range(start..end)
+        .next()
+        .map(|(&off, buf)| (off, off + buf.len() as u64));
+      let (seg_end, next_end) = match next_overlap {
+        Some((off, n_end)) => (off, Some(n_end)),
+        None => (end, None),
+      };
+      if seg_end > start {
+        let seg_len = (seg_end - start) as usize;
+        self.push_disjoint_chunk(start, &data[..seg_len]);
+        data = &data[seg_len..];
+        start = seg_end;
+      }
+      if let Some(n_end) = next_end {
+        if n_end >= end {
+          break;
+        }
+        let skip = (n_end - start) as usize;
+        data = &data[skip..];
+        start = n_end;
+      }
+    }
+  }
+
+  fn push_disjoint_chunk(&mut self, start: u64, slice: &[u8]) {
+    if let Some((&prev_off, prev_buf)) = self.chunks.range(..start).next_back()
+      && prev_off + prev_buf.len() as u64 == start
+      && prev_buf.len().saturating_add(slice.len()) <= MAX_CHUNK_MERGE_BYTES
+      && let Some(prev_mut) = self.chunks.get_mut(&prev_off)
+    {
+      prev_mut.extend_from_slice(slice);
+      self.chunk_bytes += slice.len();
+      return;
+    }
+    self.chunk_bytes += slice.len();
+    self.chunks.insert(start, slice.to_vec());
   }
 
   /// Copies contiguous readable bytes into `out`, returning the count.
   pub fn read(&mut self, out: &mut [u8]) -> usize {
-    let mut copied = 0;
-    while copied < out.len() {
-      let rel = (self.read_off - self.base) as usize;
-      let run = self.contig(rel);
-      if run == 0 {
-        break;
-      }
-      let take = run.min(out.len() - copied);
-      out[copied..copied + take].copy_from_slice(&self.buf[rel..rel + take]);
-      copied += take;
+    let rel = (self.read_off - self.base) as usize;
+    let avail = self.buf.len().saturating_sub(rel);
+    let take = avail.min(out.len());
+    if take > 0 {
+      out[..take].copy_from_slice(&self.buf[rel..rel + take]);
       self.read_off += take as u64;
     }
-    // Compact only once the consumed prefix is at least half the buffer, so
-    // each byte moves an amortised constant number of times. The unread tail
-    // stays bounded by the flow-control window.
     let drop = (self.read_off - self.base) as usize;
-    if drop > 0 && drop * 2 >= self.buf.len() {
-      self.compact();
+    if drop == self.buf.len() {
+      self.base = self.read_off;
+      self.buf.clear();
+      if self.buf.capacity() > SHRINK_HEAD_CAP_THRESHOLD {
+        self.buf = Vec::new();
+      }
+    } else if drop > 0 && drop * 2 >= self.buf.len() {
+      self.base = self.read_off;
+      self.buf.drain(..drop);
     }
-    copied
+    take
   }
 
   /// Bytes readable without waiting for another frame.
   pub fn readable(&self) -> usize {
-    self.contig((self.read_off - self.base) as usize)
-  }
-
-  /// Number of consecutive received bits starting at bit index `idx`.
-  fn contig(&self, idx: usize) -> usize {
-    let words = self.bitmap.len();
-    let mut word = idx / 64;
-    if word >= words {
-      return 0;
-    }
-    let bit = idx % 64;
-    let mut run = (self.bitmap[word] >> bit).trailing_ones() as usize;
-    if bit + run < 64 {
-      return run;
-    }
-    word += 1;
-    while word < words && self.bitmap[word] == u64::MAX {
-      run += 64;
-      word += 1;
-    }
-    if word < words {
-      run += self.bitmap[word].trailing_ones() as usize;
-    }
-    run
-  }
-
-  /// Drops the consumed prefix and shifts the bitmap to match.
-  fn compact(&mut self) {
-    let drop = (self.read_off - self.base) as usize;
-    self.base = self.read_off;
-    self.buf.drain(..drop);
-    let words = drop / 64;
-    let bits = drop % 64;
-    if words >= self.bitmap.len() {
-      self.bitmap.clear();
-    } else {
-      self.bitmap.drain(..words);
-      if bits != 0 {
-        for idx in 0..self.bitmap.len() {
-          let cur = self.bitmap[idx];
-          let next = self.bitmap.get(idx + 1).copied().unwrap_or(0);
-          self.bitmap[idx] = (cur >> bits) | (next << (64 - bits));
-        }
-      }
-      while self.bitmap.last() == Some(&0) {
-        self.bitmap.pop();
-      }
-    }
+    self
+      .buf
+      .len()
+      .saturating_sub((self.read_off - self.base) as usize)
   }
 
   /// Whether every byte up to the final size has arrived.
@@ -235,11 +244,11 @@ impl Assembler {
     self.base
   }
 
-  /// Current internal buffer length in bytes.
+  /// Current internal buffered byte count across contiguous head and sparse chunks.
   #[must_use]
   #[inline]
   pub fn buf_len(&self) -> usize {
-    self.buf.len()
+    self.buf.len() + self.chunk_bytes
   }
 }
 

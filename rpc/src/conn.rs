@@ -6,7 +6,10 @@ use hio_quic_core::recovery::PathTelemetry;
 use hio_quic_plain::{PlainConn, PlainStream};
 use hio_trait::UdpDriver;
 
-use crate::{error::RpcResult, frame::map_quic_err};
+use crate::{
+  error::{RpcErr, RpcResult},
+  frame::map_quic_err,
+};
 
 /// Per-core `!Send` bidirectional RPC byte stream.
 pub trait RpcStream {
@@ -22,11 +25,60 @@ pub trait RpcStream {
   /// Sends `data` followed by `FIN`.
   fn send_and_finish(&mut self, data: &[u8]) -> impl Future<Output = RpcResult<()>>;
 
+  /// Sends `head` immediately followed by `body` and optional `FIN` without combining buffers.
+  fn send_pair(
+    &mut self,
+    head: &[u8],
+    body: &[u8],
+    finish: bool,
+  ) -> impl Future<Output = RpcResult<()>> {
+    async move {
+      if !head.is_empty() {
+        self.send(head).await?;
+      }
+      if finish {
+        self.send_and_finish(body).await
+      } else {
+        if !body.is_empty() {
+          self.send(body).await?;
+        }
+        Ok(())
+      }
+    }
+  }
+
   /// Reads up to `max_len` bytes, returning empty `Vec` on clean EOF.
   fn recv_chunk(&mut self, max_len: usize) -> impl Future<Output = RpcResult<Vec<u8>>>;
 
+  /// Reads up to `dst.len()` contiguous bytes into `dst`, returning `0` on clean EOF.
+  fn recv_chunk_into(&mut self, dst: &mut [u8]) -> impl Future<Output = RpcResult<usize>> {
+    async move {
+      if dst.is_empty() {
+        return Ok(0);
+      }
+      let chunk = self.recv_chunk(dst.len()).await?;
+      let n = chunk.len().min(dst.len());
+      dst[..n].copy_from_slice(&chunk[..n]);
+      Ok(n)
+    }
+  }
+
   /// Reads exactly `len` bytes unless the stream terminates early.
   fn recv_exact(&mut self, len: usize) -> impl Future<Output = RpcResult<Vec<u8>>>;
+
+  /// Reads exactly `dst.len()` bytes into `dst` without allocating, failing on early EOF.
+  fn recv_exact_into(&mut self, mut dst: &mut [u8]) -> impl Future<Output = RpcResult<()>> {
+    async move {
+      while !dst.is_empty() {
+        let n = self.recv_chunk_into(dst).await?;
+        if n == 0 {
+          return Err(RpcErr::Closed);
+        }
+        dst = &mut dst[n..];
+      }
+      Ok(())
+    }
+  }
 }
 
 /// Per-core `!Send` multiplexed RPC connection carrying live path telemetry.
@@ -70,14 +122,32 @@ impl<D: UdpDriver + 'static> RpcStream for PlainStream<D> {
       .map_err(map_quic_err)
   }
 
+  async fn send_pair(&mut self, head: &[u8], body: &[u8], finish: bool) -> RpcResult<()> {
+    PlainStream::send_pair(self, head, body, finish)
+      .await
+      .map_err(map_quic_err)
+  }
+
   async fn recv_chunk(&mut self, max_len: usize) -> RpcResult<Vec<u8>> {
     PlainStream::recv_chunk(self, max_len)
       .await
       .map_err(map_quic_err)
   }
 
+  async fn recv_chunk_into(&mut self, dst: &mut [u8]) -> RpcResult<usize> {
+    PlainStream::recv_chunk_into(self, dst)
+      .await
+      .map_err(map_quic_err)
+  }
+
   async fn recv_exact(&mut self, len: usize) -> RpcResult<Vec<u8>> {
     PlainStream::recv_exact(self, len)
+      .await
+      .map_err(map_quic_err)
+  }
+
+  async fn recv_exact_into(&mut self, dst: &mut [u8]) -> RpcResult<()> {
+    PlainStream::recv_exact_into(self, dst)
       .await
       .map_err(map_quic_err)
   }

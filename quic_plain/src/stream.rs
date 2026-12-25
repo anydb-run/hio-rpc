@@ -141,10 +141,149 @@ impl<D: UdpDriver + 'static> PlainStream<D> {
     Ok(())
   }
 
+  /// Sends `head` followed immediately by `body` (and optional `FIN`) without
+  /// allocating a combined temporary buffer.
+  pub async fn send_pair(&mut self, head: &[u8], body: &[u8], finish: bool) -> Result<()> {
+    let total = head.len().saturating_add(body.len());
+    let fast_done = if total <= MAX_SEND_BUF {
+      let mut conn = self.conn.borrow_mut();
+      if conn.is_closing_or_closed() {
+        return Err(conn.close_err_or_closed());
+      }
+      let st = conn
+        .stream_map
+        .get_mut(&self.id)
+        .ok_or(Error::StreamState)?;
+      if let Some(code) = st.send.stop_sending {
+        return Err(Error::StreamStop(code));
+      }
+      if let Some(code) = st.send.reset {
+        return Err(Error::StreamReset(code));
+      }
+      if st.send.fin_off.is_some() {
+        return Err(Error::StreamState);
+      }
+      let room = MAX_SEND_BUF.saturating_sub(st.send.buf.len());
+      if room >= total {
+        if !head.is_empty() {
+          st.send.push(head);
+        }
+        if !body.is_empty() {
+          st.send.push(body);
+        }
+        if finish {
+          st.send.finish();
+        }
+        conn.queue_send(self.id);
+        drop(conn);
+        self.inner.schedule_conn(&self.conn, Instant::now());
+        true
+      } else {
+        false
+      }
+    } else {
+      false
+    };
+    if fast_done {
+      return Ok(());
+    }
+    self.send(head).await?;
+    if finish {
+      self.send_and_finish(body).await
+    } else {
+      self.send(body).await
+    }
+  }
+
   /// Sends bytes followed by `FIN`.
   pub async fn send_and_finish(&mut self, data: &[u8]) -> Result<()> {
     self.send(data).await?;
     self.finish().await
+  }
+
+  /// Reads the next contiguous chunk directly into `dst`, returning `0` on clean EOF.
+  pub async fn recv_chunk_into(&mut self, dst: &mut [u8]) -> Result<usize> {
+    if dst.is_empty() {
+      return Ok(0);
+    }
+    let mut guard = StreamRecvGuard {
+      conn: &self.conn,
+      id: self.id,
+      armed: false,
+    };
+    let (res, need_tx) = poll_fn(|cx| {
+      let mut conn = self.conn.borrow_mut();
+      let is_closed = conn.is_closing_or_closed();
+      let close_err = if is_closed {
+        Some(conn.close_err_or_closed())
+      } else {
+        None
+      };
+      let Some(st) = conn.stream_map.get_mut(&self.id) else {
+        return Poll::Ready((
+          match close_err {
+            Some(err) if !is_clean_close(&err) => Err(err),
+            _ => Ok(0),
+          },
+          false,
+        ));
+      };
+      let avail = st.recv.asm.readable();
+      if avail > 0 {
+        let n = st.recv.asm.read(dst);
+        st.recv_waker.clear();
+        guard.armed = false;
+        let prev_ctrl = conn.ctrl_li.len();
+        conn.on_stream_bytes_read(self.id, n as u64);
+        let notify = conn.ctrl_li.len() > prev_ctrl;
+        return Poll::Ready((Ok(n), notify));
+      }
+      if st.recv.asm.complete() {
+        st.recv_waker.clear();
+        guard.armed = false;
+        return Poll::Ready((Ok(0), false));
+      }
+      if let Some(code) = st.recv.reset {
+        st.recv_waker.clear();
+        guard.armed = false;
+        return if st.recv_reported {
+          Poll::Ready((Ok(0), false))
+        } else {
+          st.recv_reported = true;
+          Poll::Ready((Err(Error::StreamReset(code)), false))
+        };
+      }
+      if let Some(err) = close_err {
+        st.recv_waker.clear();
+        guard.armed = false;
+        return if is_clean_close(&err) {
+          Poll::Ready((Ok(0), false))
+        } else {
+          Poll::Ready((Err(err), false))
+        };
+      }
+      st.recv_waker.set(cx.waker());
+      guard.armed = true;
+      Poll::Pending
+    })
+    .await;
+    drop(guard);
+    if need_tx {
+      self.inner.schedule_conn(&self.conn, Instant::now());
+    }
+    res
+  }
+
+  /// Reads exactly `dst.len()` bytes into `dst` without allocating, failing on early EOF.
+  pub async fn recv_exact_into(&mut self, mut dst: &mut [u8]) -> Result<()> {
+    while !dst.is_empty() {
+      let n = self.recv_chunk_into(dst).await?;
+      if n == 0 {
+        return Err(Error::Short);
+      }
+      dst = &mut dst[n..];
+    }
+    Ok(())
   }
 
   /// Reads the next contiguous chunk without allocating before data is ready.

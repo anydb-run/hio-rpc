@@ -9,7 +9,7 @@ use std::{
   time::{Duration, Instant},
 };
 
-use hio_exec::{Either, select, sleep, spawn_local};
+use hio_exec::{Either, select, sleep, spawn_local, timeout};
 use hio_quic_core::error::Error as QuicErr;
 use hio_quic_plain::{
   EndpointCaps, EndpointStats, PlainConn, PlainEndpoint, PlainEndpointSet, PlainStream,
@@ -23,8 +23,10 @@ use ihash::{HashMap, HashMapExt};
 use crate::{
   ctx::CallCtx,
   error::{ERR_CANCELED, ERR_DEADLINE_EXCEEDED, ERR_OVERLOADED, RpcErr, RpcResult},
-  frame::{MsgKind, RpcFrame, read_frame_limited, write_frame},
+  frame::{MsgKind, RpcFrame, read_rpc_frame_head, write_frame},
 };
+
+const DEFAULT_HEAD_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Server admission and buffering bounds protecting single-core memory and latency.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,6 +39,8 @@ pub struct ServerLimits {
   pub max_inflight_bytes: usize,
   /// Maximum allowed single frame payload size on read.
   pub max_frame_bytes: usize,
+  /// Maximum time allowed to read the initial frame header (or body when unbounded).
+  pub head_timeout: Duration,
 }
 
 impl Default for ServerLimits {
@@ -46,6 +50,7 @@ impl Default for ServerLimits {
       max_queued_streams: 256,
       max_inflight_bytes: 64 * 1024 * 1024,
       max_frame_bytes: 16 * 1024 * 1024,
+      head_timeout: DEFAULT_HEAD_TIMEOUT,
     }
   }
 }
@@ -74,6 +79,12 @@ impl ServerLimits {
     self.max_frame_bytes = val.max(1);
     self
   }
+
+  /// Sets maximum wait allowed for receiving the initial frame header on an accepted stream.
+  pub fn with_head_timeout(mut self, val: Duration) -> Self {
+    self.head_timeout = val.max(Duration::from_millis(1));
+    self
+  }
 }
 
 /// Live admission, task, and cancellation counters for [`RpcServer`].
@@ -97,6 +108,7 @@ pub struct ServerMetrics {
 
 struct ServerState {
   limits: ServerLimits,
+  read_sem: Semaphore,
   stream_sem: Semaphore,
   byte_sem: Semaphore,
   inflight_streams: Cell<usize>,
@@ -110,8 +122,14 @@ struct ServerState {
 
 impl ServerState {
   fn new(limits: ServerLimits) -> Self {
+    let read_cap = limits
+      .max_inflight_streams
+      .saturating_add(limits.max_queued_streams)
+      .saturating_mul(2)
+      .clamp(64, MAX_PERMIT);
     Self {
       limits,
+      read_sem: Semaphore::new(read_cap),
       stream_sem: Semaphore::new(limits.max_inflight_streams.min(MAX_PERMIT)),
       byte_sem: Semaphore::new(limits.max_inflight_bytes.min(MAX_PERMIT)),
       inflight_streams: Cell::new(0),
@@ -395,41 +413,47 @@ async fn dispatch_stream<D: UdpDriver + 'static, H: RpcHandler<D> + 'static>(
   mut stream: PlainStream<D>,
 ) {
   let max_frame = state.limits.max_frame_bytes;
-  let Ok(Some(first)) = read_frame_limited(&mut stream, max_frame).await else {
-    return;
+  let head_timeout = state.limits.head_timeout;
+  let head = {
+    let Ok(Ok(_read_guard)) = timeout(head_timeout, state.read_sem.acquire(1)).await else {
+      return;
+    };
+    let Ok(Ok(Some(head))) =
+      timeout(head_timeout, read_rpc_frame_head(&mut stream, max_frame)).await
+    else {
+      return;
+    };
+    head
   };
   let arrival = Instant::now();
-  if first.kind == MsgKind::Cancel {
-    if first.payload.len() == 8 {
-      let target_id = u64::from_le_bytes([
-        first.payload[0],
-        first.payload[1],
-        first.payload[2],
-        first.payload[3],
-        first.payload[4],
-        first.payload[5],
-        first.payload[6],
-        first.payload[7],
-      ]);
-      if let Some(source) = cancels.borrow().get(&target_id) {
-        source.abort();
-        state
-          .canceled_mid_flight
-          .set(state.canceled_mid_flight.get() + 1);
+  if head.kind == MsgKind::Cancel {
+    if head.payload_len == 8 {
+      let mut target_buf = [0_u8; 8];
+      if timeout(head_timeout, stream.recv_exact_into(&mut target_buf))
+        .await
+        .is_ok_and(|res| res.is_ok())
+      {
+        let target_id = u64::from_le_bytes(target_buf);
+        if let Some(source) = cancels.borrow().get(&target_id) {
+          source.abort();
+          state
+            .canceled_mid_flight
+            .set(state.canceled_mid_flight.get() + 1);
+        }
       }
     }
     return;
   }
 
-  let deadline = first
+  let deadline = head
     .timeout_ms
     .map(|ms| arrival + Duration::from_millis(ms));
-  if first.timeout_ms == Some(0) || deadline.is_some_and(|d| Instant::now() >= d) {
+  if head.timeout_ms == Some(0) || deadline.is_some_and(|d| Instant::now() >= d) {
     state.rejected_expired.set(state.rejected_expired.get() + 1);
     let _ = send_err(
       &mut stream,
-      first.service_id,
-      first.method_id,
+      head.service_id,
+      head.method_id,
       ERR_DEADLINE_EXCEEDED,
       "deadline exceeded",
     )
@@ -446,14 +470,14 @@ async fn dispatch_stream<D: UdpDriver + 'static, H: RpcHandler<D> + 'static>(
     stream_id,
   };
 
-  let permit = match acquire_permit(&state, first.payload.len(), deadline, &cancel_token).await {
+  let permit = match acquire_permit(&state, head.payload_len, deadline, &cancel_token).await {
     Ok(p) => p,
     Err(RpcErr::Timeout) => {
       state.rejected_expired.set(state.rejected_expired.get() + 1);
       let _ = send_err(
         &mut stream,
-        first.service_id,
-        first.method_id,
+        head.service_id,
+        head.method_id,
         ERR_DEADLINE_EXCEEDED,
         "deadline exceeded while queued",
       )
@@ -463,8 +487,8 @@ async fn dispatch_stream<D: UdpDriver + 'static, H: RpcHandler<D> + 'static>(
     Err(RpcErr::Canceled) => {
       let _ = send_err(
         &mut stream,
-        first.service_id,
-        first.method_id,
+        head.service_id,
+        head.method_id,
         ERR_CANCELED,
         "canceled while queued",
       )
@@ -477,8 +501,8 @@ async fn dispatch_stream<D: UdpDriver + 'static, H: RpcHandler<D> + 'static>(
         .set(state.rejected_overloaded.get() + 1);
       let _ = send_err(
         &mut stream,
-        first.service_id,
-        first.method_id,
+        head.service_id,
+        head.method_id,
         ERR_OVERLOADED,
         "server overloaded",
       )
@@ -493,8 +517,8 @@ async fn dispatch_stream<D: UdpDriver + 'static, H: RpcHandler<D> + 'static>(
     state.rejected_expired.set(state.rejected_expired.get() + 1);
     let _ = send_err(
       &mut stream,
-      first.service_id,
-      first.method_id,
+      head.service_id,
+      head.method_id,
       ERR_DEADLINE_EXCEEDED,
       "deadline exceeded before dispatch",
     )
@@ -505,8 +529,8 @@ async fn dispatch_stream<D: UdpDriver + 'static, H: RpcHandler<D> + 'static>(
     drop(permit);
     let _ = send_err(
       &mut stream,
-      first.service_id,
-      first.method_id,
+      head.service_id,
+      head.method_id,
       ERR_CANCELED,
       "canceled before dispatch",
     )
@@ -514,6 +538,72 @@ async fn dispatch_stream<D: UdpDriver + 'static, H: RpcHandler<D> + 'static>(
     return;
   }
 
+  let payload = if head.payload_len > 0 {
+    let body_timeout = match deadline {
+      Some(d) => {
+        let now = Instant::now();
+        if d > now {
+          d.duration_since(now)
+        } else {
+          drop(permit);
+          state.rejected_expired.set(state.rejected_expired.get() + 1);
+          let _ = send_err(
+            &mut stream,
+            head.service_id,
+            head.method_id,
+            ERR_DEADLINE_EXCEEDED,
+            "deadline exceeded before payload",
+          )
+          .await;
+          return;
+        }
+      }
+      None => head_timeout,
+    };
+    match select(
+      timeout(body_timeout, stream.recv_exact(head.payload_len)),
+      cancel_token.aborted(),
+    )
+    .await
+    {
+      Either::Left(Ok(Ok(bytes))) => bytes,
+      Either::Left(Ok(Err(_))) => {
+        drop(permit);
+        return;
+      }
+      Either::Left(Err(_)) => {
+        drop(permit);
+        if deadline.is_some() {
+          state.rejected_expired.set(state.rejected_expired.get() + 1);
+          let _ = send_err(
+            &mut stream,
+            head.service_id,
+            head.method_id,
+            ERR_DEADLINE_EXCEEDED,
+            "deadline exceeded reading payload",
+          )
+          .await;
+        }
+        return;
+      }
+      Either::Right(()) => {
+        drop(permit);
+        let _ = send_err(
+          &mut stream,
+          head.service_id,
+          head.method_id,
+          ERR_CANCELED,
+          "canceled reading payload",
+        )
+        .await;
+        return;
+      }
+    }
+  } else {
+    Vec::new()
+  };
+
+  let first = head.into_frame(payload);
   let ctx = CallCtx::new(deadline, cancel_token, first.idem_key);
   match deadline {
     Some(d) => {

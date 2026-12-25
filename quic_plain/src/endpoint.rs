@@ -29,8 +29,8 @@ use crate::{
     split_gro_segments,
   },
   conn::{
-    CloseKind, ConnPhase, ConnState, DEFAULT_MAX_UDP, ShortPkt, decode_hello, fresh_client_dcid,
-    fresh_routed_dcid,
+    CloseKind, ConnPhase, ConnState, DEFAULT_MAX_UDP, ShortPkt, TxCtx, TxScratch, decode_hello,
+    fresh_client_dcid, fresh_routed_dcid,
   },
   conn_handle::PlainConn,
   protect::PlainProtect,
@@ -221,6 +221,11 @@ impl<D: UdpDriver + 'static> EndpointInner<D> {
     if self.draining.get() {
       return;
     }
+    if self.conn_map.borrow().len() >= self.cfg.max_conn {
+      let mut stats = self.stats.borrow_mut();
+      stats.rx_conn_rejected = stats.rx_conn_rejected.saturating_add(1);
+      return;
+    }
     let local_dcid = fresh_routed_dcid(self.cfg.route);
     let mut state = ConnState::new(from, local_dcid, scid, true, self.cfg, now);
     state.orig_client_scid = Some(scid);
@@ -283,6 +288,7 @@ impl<D: UdpDriver + 'static> EndpointInner<D> {
     &self,
     now: Instant,
     pool: &mut PacketPool,
+    scratch: &mut TxScratch,
     out: &mut VecDeque<(SocketAddr, Vec<u8>)>,
   ) -> (bool, Option<Instant>) {
     let mark_drain = self.draining.get();
@@ -326,6 +332,14 @@ impl<D: UdpDriver + 'static> EndpointInner<D> {
     }
 
     // Drain only connections queued with pending transmit/timer work.
+    let mut tx_ctx = TxCtx {
+      now,
+      protect: &self.protect,
+      mark_drain,
+      pool,
+      scratch,
+      out,
+    };
     let mut ready_cnt = self.ready_q.borrow().len();
     while ready_cnt > 0 {
       ready_cnt -= 1;
@@ -345,7 +359,7 @@ impl<D: UdpDriver + 'static> EndpointInner<D> {
         continue;
       }
       visits = visits.saturating_add(1);
-      if conn.poll_transmit(now, &self.protect, mark_drain, pool, out) {
+      if conn.poll_transmit(&mut tx_ctx) {
         more = true;
         conn.tx_queued = true;
         self.ready_q.borrow_mut().push_back(dcid);
@@ -560,13 +574,14 @@ impl<D: UdpDriver + 'static> PlainEndpoint<D> {
     let tx_task = spawn_local(async move {
       let mut out = VecDeque::with_capacity(BATCH_CAP);
       let mut pool = PacketPool::new();
+      let mut scratch = TxScratch::new();
       let gso_max_seg = tx_inner.caps.gso_max_seg;
       loop {
         if tx_inner.closed.get() {
           break;
         }
         let now = Instant::now();
-        let (more, deadline) = tx_inner.drive_timers_and_tx(now, &mut pool, &mut out);
+        let (more, deadline) = tx_inner.drive_timers_and_tx(now, &mut pool, &mut scratch, &mut out);
         let sent_any = !out.is_empty();
         if sent_any {
           let mut stats = *tx_inner.stats.borrow();

@@ -100,52 +100,59 @@ struct CubicEpoch {
 struct HyStart {
   last_round_min_us: u64,
   curr_round_min_us: u64,
+  css_baseline_us: u64,
   sample_cnt: u8,
   css_rounds: u8,
   in_css: bool,
-  round_start_delivered: u64,
+  round_end_delivered: u64,
 }
 
 impl HyStart {
-  fn reset_round(&mut self, delivered: u64) {
+  fn on_round_end(&mut self, delivered: u64, cwnd: u64) -> bool {
+    let mut exit_ss = false;
+    if self.in_css {
+      if self.curr_round_min_us > 0 && self.curr_round_min_us < self.css_baseline_us {
+        self.in_css = false;
+        self.css_rounds = 0;
+        self.css_baseline_us = 0;
+      } else {
+        self.css_rounds = self.css_rounds.saturating_add(1);
+        if self.css_rounds >= HYSTART_CSS_ROUNDS {
+          self.in_css = false;
+          self.css_rounds = 0;
+          self.css_baseline_us = 0;
+          exit_ss = true;
+        }
+      }
+    }
     if self.curr_round_min_us > 0 {
       self.last_round_min_us = self.curr_round_min_us;
     }
     self.curr_round_min_us = 0;
     self.sample_cnt = 0;
-    self.round_start_delivered = delivered;
+    self.round_end_delivered = delivered.saturating_add(cwnd);
+    exit_ss
   }
 
-  /// Returns `true` if HyStart++ triggers slow-start exit into congestion avoidance.
-  fn on_rtt(&mut self, rtt_us: u64, delivered: u64) -> bool {
+  /// Records one RTT sample within the current round; enters Conservative Slow Start
+  /// when minimum round delay rises, while actual `css_rounds` advance once per RTT round.
+  fn on_rtt(&mut self, rtt_us: u64) {
     if rtt_us == 0 {
-      return false;
+      return;
     }
     if self.curr_round_min_us == 0 || rtt_us < self.curr_round_min_us {
       self.curr_round_min_us = rtt_us;
     }
     self.sample_cnt = self.sample_cnt.saturating_add(1);
-    if self.sample_cnt < HYSTART_MIN_SAMPLES || self.last_round_min_us == 0 {
-      return false;
+    if self.sample_cnt < HYSTART_MIN_SAMPLES || self.last_round_min_us == 0 || self.in_css {
+      return;
     }
     let thresh = (self.last_round_min_us / 8).clamp(HYSTART_MIN_ETA_US, HYSTART_MAX_ETA_US);
     if self.curr_round_min_us >= self.last_round_min_us.saturating_add(thresh) {
-      if !self.in_css {
-        self.in_css = true;
-        self.css_rounds = 0;
-      } else {
-        self.css_rounds = self.css_rounds.saturating_add(1);
-        if self.css_rounds >= HYSTART_CSS_ROUNDS {
-          self.in_css = false;
-          self.reset_round(delivered);
-          return true;
-        }
-      }
-    } else if self.in_css {
-      self.in_css = false;
+      self.in_css = true;
       self.css_rounds = 0;
+      self.css_baseline_us = self.curr_round_min_us;
     }
-    false
   }
 }
 
@@ -160,6 +167,7 @@ pub struct IntraDcCubic {
   pub recovery_start: Option<Instant>,
   epoch: CubicEpoch,
   hystart: HyStart,
+  cwnd_inc: u64,
   delivered: u64,
   delivery_rate_byte_s: u64,
   ecn_stamp: Option<Instant>,
@@ -175,6 +183,7 @@ impl IntraDcCubic {
       recovery_start: None,
       epoch: CubicEpoch::default(),
       hystart: HyStart::default(),
+      cwnd_inc: 0,
       delivered: 0,
       delivery_rate_byte_s: 0,
       ecn_stamp: None,
@@ -209,46 +218,51 @@ impl IntraDcCubic {
     }
 
     if self.core.cwnd < self.core.ssthresh {
+      if self.hystart.round_end_delivered == 0 {
+        self.hystart.round_end_delivered = self.core.cwnd;
+      }
       let rtt_us = micro(sample.rtt);
-      if self.hystart.on_rtt(rtt_us, self.delivered) {
+      self.hystart.on_rtt(rtt_us);
+      let grow = if self.hystart.in_css {
+        (sample.acked_byte / 4).max(1)
+      } else {
+        sample.acked_byte
+      };
+      self.core.cwnd = self.core.cwnd.saturating_add(grow);
+      if self.delivered >= self.hystart.round_end_delivered
+        && self.hystart.on_round_end(self.delivered, self.core.cwnd)
+      {
         self.core.ssthresh = self.core.cwnd;
         self.core.state = CcPhase::CongestionAvoidance;
-      } else {
-        let grow = if self.hystart.in_css {
-          (sample.acked_byte / 4).max(1)
-        } else {
-          sample.acked_byte
-        };
-        self.core.cwnd = self.core.cwnd.saturating_add(grow);
-        if self
-          .delivered
-          .saturating_sub(self.hystart.round_start_delivered)
-          >= self.core.cwnd
-        {
-          self.hystart.reset_round(self.delivered);
-        }
       }
     } else {
       self.core.state = CcPhase::CongestionAvoidance;
       let mss = self.core.max_datagram as f64;
       let cwnd_seg = self.core.cwnd as f64 / mss;
       let epoch = &mut self.epoch;
-      let start = *epoch.start.get_or_insert(sample.sent_at);
+      let start = *epoch.start.get_or_insert(sample.now);
       if epoch.k == 0.0 && epoch.w_max > cwnd_seg {
         epoch.k = ((epoch.w_max - cwnd_seg) / CUBIC_C).cbrt();
       }
-      let t = sample
-        .sent_at
-        .saturating_duration_since(start)
-        .as_secs_f64();
+      let t = sample.now.saturating_duration_since(start).as_secs_f64();
       let target_seg = epoch.w_max + CUBIC_C * (t - epoch.k).powi(3);
       let target = target_seg * mss;
-      let inc = if target > self.core.cwnd as f64 {
-        ((target - self.core.cwnd as f64) * sample.acked_byte as f64 / self.core.cwnd as f64) as u64
+      let mss_u64 = self.core.max_datagram.max(1);
+      if target > self.core.cwnd as f64 {
+        let delta = ((target - self.core.cwnd as f64) as u64).clamp(mss_u64, self.core.cwnd);
+        let scaled = u64::try_from(
+          u128::from(sample.acked_byte).saturating_mul(u128::from(delta)) / u128::from(mss_u64),
+        )
+        .unwrap_or(u64::MAX);
+        self.cwnd_inc = self.cwnd_inc.saturating_add(scaled);
       } else {
-        (sample.acked_byte * self.core.max_datagram) / self.core.cwnd.max(self.core.max_datagram)
-      };
-      self.core.cwnd = self.core.cwnd.saturating_add(inc.max(1));
+        // RFC 9002 §7.3.3: Reno-friendly growth steps by at most 1 MSS per cwnd.
+        self.cwnd_inc = self.cwnd_inc.saturating_add(sample.acked_byte);
+      }
+      while self.cwnd_inc >= self.core.cwnd && self.core.cwnd > 0 {
+        self.cwnd_inc -= self.core.cwnd;
+        self.core.cwnd = self.core.cwnd.saturating_add(mss_u64);
+      }
     }
     self.core.clamp_cwnd();
     self.pacer.update(self.core.cwnd, self.core.srtt);
@@ -262,9 +276,15 @@ impl IntraDcCubic {
     }
     let mss = self.core.max_datagram as f64;
     let cwnd_seg = self.core.cwnd as f64 / mss;
-    self.epoch.w_max = self.epoch.w_max.max(cwnd_seg);
+    // RFC 9438 §4.7: fast convergence shrinks w_max when loss repeats below previous peak.
+    if cwnd_seg < self.epoch.w_max {
+      self.epoch.w_max = cwnd_seg * (1.0 + CUBIC_BETA) / 2.0;
+    } else {
+      self.epoch.w_max = cwnd_seg;
+    }
     self.epoch.start = None;
     self.epoch.k = 0.0;
+    self.cwnd_inc = 0;
     let floor = (2 * self.core.max_datagram).max(self.core.cfg.min_cwnd);
     let reduced = ((self.core.cwnd as f64) * CUBIC_BETA) as u64;
     self.core.cwnd = reduced.max(floor);

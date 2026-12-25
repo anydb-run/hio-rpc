@@ -148,7 +148,9 @@ impl ConnState {
         }
         FrameRef::Owned(Frame::Ack { delay, range_li }) => {
           let delay_dur = Duration::from_micros(delay.saturating_mul(8));
-          self.on_ack_frame(now, SPACE_DATA, &range_li, delay_dur);
+          if !self.on_ack_frame(now, SPACE_DATA, &range_li, delay_dur) {
+            return;
+          }
         }
         FrameRef::Stream {
           id,
@@ -173,16 +175,14 @@ impl ConnState {
           if max > self.conn_send_max {
             self.conn_send_max = max;
             self.conn_blocked_at = None;
-            let ids: Vec<u64> = self
-              .stream_map
-              .iter()
-              .filter(|(_, st)| st.send.has_new() && st.send.sent_off < st.send.max_data)
-              .map(|(&id, _)| id)
-              .collect();
-            for id in ids {
-              self.queue_send(id);
-              if let Some(st) = self.stream_map.get_mut(&id) {
+            while let Some(id) = self.conn_blocked_streams.pop_front() {
+              let wake = self.stream_map.get_mut(&id).is_some_and(|st| {
+                st.send.queued = false;
                 st.send_waker.wake();
+                st.send.has_new() && st.send.sent_off < st.send.max_data
+              });
+              if wake {
+                self.queue_send(id);
               }
             }
           }
@@ -272,11 +272,30 @@ impl ConnState {
           .ack_deadline
           .get_or_insert(now + self.cfg.max_ack_delay);
       }
+    } else {
+      // Pure ACK / padding packets do not require acknowledgement and must not
+      // evict ack-eliciting packet numbers from the bounded `recv_pn` window.
+      self.recv_pn[SPACE_DATA].remove(&pn);
     }
   }
 
   /// Processes an ACK frame, retiring acknowledged data and requeuing lost frames.
-  fn on_ack_frame(&mut self, now: Instant, space: usize, range_li: &[AckRange], delay: Duration) {
+  fn on_ack_frame(
+    &mut self,
+    now: Instant,
+    space: usize,
+    range_li: &[AckRange],
+    delay: Duration,
+  ) -> bool {
+    if range_li
+      .iter()
+      .map(|r| r.largest)
+      .max()
+      .is_some_and(|largest| largest >= self.next_pn[space])
+    {
+      self.close_with_error(&Error::Protocol("ACK for a packet never sent"), now, true);
+      return false;
+    }
     let outcome = self.recovery.on_ack(now, space, range_li, delay);
     for frame in outcome.acked {
       if let Frame::StreamRef {
@@ -302,6 +321,7 @@ impl ConnState {
     for frame in outcome.lost {
       self.requeue_lost(space, frame);
     }
+    true
   }
 
   /// Enqueues a lost frame back into `retry_li`, skipping already-retired data.
