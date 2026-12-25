@@ -179,3 +179,105 @@ fn r2l2_04_reverse_adjacent_chunks_coalesce_to_single_chunk() {
     assert_eq!(&out[i * 16..(i + 1) * 16], &[i as u8; 16]);
   }
 }
+
+#[test]
+fn r3l2_02_reverse_single_byte_64k_coalesces_within_merge_cap() {
+  const MERGE_CAP: u64 = 64 * 1024;
+  let mut asm = Assembler::default();
+
+  // Reverse 1-byte frames over the full 64 KiB merge window must coalesce into 1 sparse chunk.
+  for off in (1..=MERGE_CAP).rev() {
+    let byte = ((off * 131 + 17) & 0xFF) as u8;
+    asm.insert(off, &[byte], false).unwrap();
+    assert_eq!(asm.sparse_chunk_cnt(), 1);
+  }
+  assert_eq!(asm.buf_len(), MERGE_CAP as usize);
+
+  // One more adjacent byte beyond 64 KiB must stay a separate chunk instead of exceeding the cap.
+  let extra_off = MERGE_CAP + 1;
+  let extra_byte = ((extra_off * 131 + 17) & 0xFF) as u8;
+  asm.insert(extra_off, &[extra_byte], true).unwrap();
+  assert_eq!(asm.sparse_chunk_cnt(), 2);
+
+  // Delivering byte 0 promotes both chunks cleanly in order.
+  let byte0 = 17_u8;
+  asm.insert(0, &[byte0], false).unwrap();
+  assert_eq!(asm.sparse_chunk_cnt(), 0);
+  let total = (MERGE_CAP + 2) as usize;
+  assert_eq!(asm.readable(), total);
+
+  let mut out = vec![0_u8; total];
+  assert_eq!(asm.read(&mut out), total);
+  assert!(asm.complete());
+  assert_eq!(asm.buf_len(), 0);
+  for (idx, &got) in out.iter().enumerate() {
+    let expected = ((idx as u64 * 131 + 17) & 0xFF) as u8;
+    assert_eq!(got, expected, "mismatch at offset {idx}");
+  }
+}
+
+#[test]
+fn r3l2_02_right_to_left_bridge_and_wrapped_promote_preserve_exact_bytes() {
+  let mut asm = Assembler::default();
+
+  // Large right-hand tail (32 KiB) preceded by alternating 1B chunks and 1B holes.
+  const TAIL_OFF: u64 = 32 * 1024;
+  const TAIL_LEN: usize = 32 * 1024;
+  let tail: Vec<u8> = (0..TAIL_LEN)
+    .map(|i| (((TAIL_OFF + i as u64) * 73 + 5) & 0xFF) as u8)
+    .collect();
+  asm.insert(TAIL_OFF, &tail, false).unwrap();
+
+  const PAIR_CNT: u64 = 2048;
+  const PREFIX_START: u64 = TAIL_OFF - PAIR_CNT * 2;
+  for idx in 0..PAIR_CNT {
+    let off = PREFIX_START + idx * 2;
+    let byte = ((off * 73 + 5) & 0xFF) as u8;
+    asm.insert(off, &[byte], false).unwrap();
+  }
+  assert_eq!(asm.sparse_chunk_cnt(), PAIR_CNT as usize + 1);
+
+  // Fill every 1-byte hole from right to left so each bridge merges a tiny prefix into the large tail.
+  for idx in (0..PAIR_CNT).rev() {
+    let hole_off = PREFIX_START + idx * 2 + 1;
+    let byte = ((hole_off * 73 + 5) & 0xFF) as u8;
+    asm.insert(hole_off, &[byte], false).unwrap();
+    assert_eq!(asm.sparse_chunk_cnt(), idx as usize + 1);
+  }
+  assert_eq!(asm.sparse_chunk_cnt(), 1);
+
+  // Also cover partial overlap across a wrapped VecDeque during promotion (`skip >= head.len()`),
+  // plus `new_len >= next_len` bridging when `prev + slice` outweighs `next`.
+  let prefix_len = PREFIX_START as usize;
+  let prefix: Vec<u8> = (0..prefix_len + 64)
+    .map(|i| ((i as u64 * 73 + 5) & 0xFF) as u8)
+    .collect();
+  asm.insert(0, &prefix, false).unwrap();
+  assert_eq!(asm.sparse_chunk_cnt(), 0);
+
+  let big_prev_off = TAIL_OFF + TAIL_LEN as u64 + 16;
+  asm.insert(big_prev_off, &[0x44; 1024], false).unwrap();
+  asm.insert(big_prev_off + 1025, &[0x66; 8], false).unwrap();
+  asm.insert(big_prev_off + 1024, &[0x55], false).unwrap();
+  assert_eq!(asm.sparse_chunk_cnt(), 1);
+
+  let gap = [0x33_u8; 16];
+  asm.insert(TAIL_OFF + TAIL_LEN as u64, &gap, false).unwrap();
+  asm.insert(big_prev_off + 1033, &[], true).unwrap();
+
+  let total = (big_prev_off + 1033) as usize;
+  let mut out = vec![0_u8; total];
+  assert_eq!(asm.read(&mut out), total);
+  assert!(asm.complete());
+  assert_eq!(asm.buf_len(), 0);
+
+  let mid_end = (TAIL_OFF + TAIL_LEN as u64) as usize;
+  for (idx, &got) in out[..mid_end].iter().enumerate() {
+    let expected = ((idx as u64 * 73 + 5) & 0xFF) as u8;
+    assert_eq!(got, expected, "mismatch at offset {idx}");
+  }
+  assert_eq!(&out[mid_end..mid_end + 16], &[0x33; 16]);
+  assert_eq!(&out[mid_end + 16..mid_end + 16 + 1024], &[0x44; 1024]);
+  assert_eq!(out[mid_end + 16 + 1024], 0x55);
+  assert_eq!(&out[mid_end + 16 + 1025..], &[0x66; 8]);
+}

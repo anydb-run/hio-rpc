@@ -5,10 +5,10 @@
 //! bidirectional stream has both a send and a receive side; a locally opened
 //! unidirectional stream has only a send side; the two mirrored shapes cover
 //! peer-opened streams. Receive data lands in an [`Assembler`], a contiguous
-//! buffer plus a received bitmap, so duplicate, overlapping and out-of-order
+//! buffer plus sparse out-of-order chunks, so duplicate, overlapping and out-of-order
 //! frames all collapse into one ordered byte stream.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 
 use crate::error::{Error, Result};
 
@@ -65,7 +65,7 @@ pub struct Assembler {
   /// Contiguous unread bytes anchored at `base`.
   buf: Vec<u8>,
   /// Sparse out-of-order byte chunks keyed by absolute start offset (`> base + buf.len()`).
-  chunks: BTreeMap<u64, Vec<u8>>,
+  chunks: BTreeMap<u64, VecDeque<u8>>,
   /// Total bytes currently held across `chunks`.
   chunk_bytes: usize,
   /// Absolute offset of `buf[0]`.
@@ -142,8 +142,15 @@ impl Assembler {
       self.chunk_bytes -= chunk.len();
       let chunk_end = chunk_off + chunk.len() as u64;
       if chunk_end > contig_end {
-        let skip = (contig_end - chunk_off) as usize;
-        self.buf.extend_from_slice(&chunk[skip..]);
+        let mut skip = (contig_end - chunk_off) as usize;
+        let (head, tail) = chunk.as_slices();
+        if skip < head.len() {
+          self.buf.extend_from_slice(&head[skip..]);
+          self.buf.extend_from_slice(tail);
+        } else {
+          skip -= head.len();
+          self.buf.extend_from_slice(&tail[skip..]);
+        }
       }
     }
   }
@@ -193,6 +200,31 @@ impl Assembler {
     Ok(())
   }
 
+  fn prepend_slice(dq: &mut VecDeque<u8>, slice: &[u8]) {
+    dq.reserve(slice.len());
+    for &byte in slice.iter().rev() {
+      dq.push_front(byte);
+    }
+  }
+
+  fn append_deque(dst: &mut VecDeque<u8>, src: &VecDeque<u8>) {
+    let (head, tail) = src.as_slices();
+    dst.reserve(src.len());
+    dst.extend(head.iter().copied());
+    dst.extend(tail.iter().copied());
+  }
+
+  fn prepend_deque(dst: &mut VecDeque<u8>, src: &VecDeque<u8>) {
+    let (head, tail) = src.as_slices();
+    dst.reserve(src.len());
+    for &byte in tail.iter().rev() {
+      dst.push_front(byte);
+    }
+    for &byte in head.iter().rev() {
+      dst.push_front(byte);
+    }
+  }
+
   fn push_disjoint_chunk(&mut self, start: u64, slice: &[u8]) -> Result<()> {
     let next_off = start + slice.len() as u64;
     let merged_prev_len =
@@ -206,20 +238,29 @@ impl Assembler {
             .then_some((prev_off, len))
         });
     if let Some((prev_off, new_len)) = merged_prev_len {
-      let bridge_next = self
+      let next_len = self
         .chunks
         .get(&next_off)
-        .is_some_and(|next_buf| new_len.saturating_add(next_buf.len()) <= MAX_CHUNK_MERGE_BYTES);
-      let next_buf = if bridge_next {
-        self.chunks.remove(&next_off)
-      } else {
-        None
-      };
-      if let Some(prev_mut) = self.chunks.get_mut(&prev_off) {
-        prev_mut.extend_from_slice(slice);
-        if let Some(tail) = next_buf {
-          prev_mut.extend_from_slice(&tail);
+        .filter(|next_buf| new_len.saturating_add(next_buf.len()) <= MAX_CHUNK_MERGE_BYTES)
+        .map(VecDeque::len);
+      if let Some(next_len) = next_len {
+        if new_len >= next_len {
+          if let Some(next_buf) = self.chunks.remove(&next_off)
+            && let Some(prev_mut) = self.chunks.get_mut(&prev_off)
+          {
+            prev_mut.reserve(slice.len() + next_buf.len());
+            prev_mut.extend(slice.iter().copied());
+            Self::append_deque(prev_mut, &next_buf);
+          }
+        } else if let Some(prev_buf) = self.chunks.remove(&prev_off)
+          && let Some(mut next_buf) = self.chunks.remove(&next_off)
+        {
+          Self::prepend_slice(&mut next_buf, slice);
+          Self::prepend_deque(&mut next_buf, &prev_buf);
+          self.chunks.insert(prev_off, next_buf);
         }
+      } else if let Some(prev_mut) = self.chunks.get_mut(&prev_off) {
+        prev_mut.extend(slice.iter().copied());
       }
       self.chunk_bytes += slice.len();
       return Ok(());
@@ -229,12 +270,10 @@ impl Assembler {
       .chunks
       .get(&next_off)
       .is_some_and(|next_buf| slice.len().saturating_add(next_buf.len()) <= MAX_CHUNK_MERGE_BYTES);
-    if can_merge_next && let Some(next_buf) = self.chunks.remove(&next_off) {
-      let mut merged = Vec::with_capacity(slice.len() + next_buf.len());
-      merged.extend_from_slice(slice);
-      merged.extend_from_slice(&next_buf);
+    if can_merge_next && let Some(mut next_buf) = self.chunks.remove(&next_off) {
+      Self::prepend_slice(&mut next_buf, slice);
       self.chunk_bytes += slice.len();
-      self.chunks.insert(start, merged);
+      self.chunks.insert(start, next_buf);
       return Ok(());
     }
 
@@ -242,7 +281,7 @@ impl Assembler {
       return Err(Error::FlowControl);
     }
     self.chunk_bytes += slice.len();
-    self.chunks.insert(start, slice.to_vec());
+    self.chunks.insert(start, VecDeque::from(slice.to_vec()));
     Ok(())
   }
 
