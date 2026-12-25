@@ -363,7 +363,17 @@ impl<D: UdpDriver + 'static> PlainStream<D> {
 
   /// Reads exactly `len` bytes unless the stream ends early.
   pub async fn recv_exact(&mut self, len: usize) -> Result<Vec<u8>> {
-    let mut out = Vec::with_capacity(len);
+    if len == 0 {
+      return Ok(Vec::new());
+    }
+    let first = self.recv_chunk(len).await?;
+    if first.is_empty() {
+      return Err(Error::Short);
+    }
+    if first.len() == len {
+      return Ok(first);
+    }
+    let mut out = first;
     while out.len() < len {
       let chunk = self.recv_chunk(len - out.len()).await?;
       if chunk.is_empty() {

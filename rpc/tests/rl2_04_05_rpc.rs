@@ -397,3 +397,145 @@ fn rl2_05_frame_write_and_head_decode_use_zero_alloc_paths() {
     assert_eq!(s2.recv_exact_alloc_calls, 0);
   });
 }
+
+#[test]
+fn hp4_01_large_timeout_head_only_does_not_bypass_head_timeout() {
+  run(async {
+    let ep = PlainEndpoint::bind(
+      current_net_core(),
+      loopback(),
+      PlainCfg::new(DcidRoute::new(0, 0))
+        .with_mode(PlainMode::Crc32c)
+        .with_idle_timeout(Duration::from_millis(250)),
+    )
+    .unwrap();
+    let addr = ep.local_addr().unwrap();
+    let srv = Rc::new(RpcServer::with_limits(
+      ep,
+      ServerLimits::default()
+        .with_max_inflight_streams(64)
+        .with_max_inflight_bytes(64 * 1024)
+        .with_max_frame_bytes(16 * 1024)
+        .with_head_timeout(Duration::from_millis(120)),
+    ));
+    let srv_run = Rc::clone(&srv);
+    let _srv_task = spawn_local(async move {
+      let _ = srv_run
+        .serve(AdmissionHandler {
+          hold_dur: Duration::from_millis(5),
+        })
+        .await;
+    });
+
+    let atk_ep = PlainEndpoint::bind(
+      current_net_core(),
+      loopback(),
+      PlainCfg::new(DcidRoute::new(0, 1))
+        .with_mode(PlainMode::Crc32c)
+        .with_idle_timeout(Duration::from_millis(250)),
+    )
+    .unwrap();
+    let atk_conn = atk_ep.connect(addr).await.unwrap();
+    let atk_client = RpcClient::new(atk_conn.clone());
+
+    // 4 streams each send only a 25B header declaring 16 KiB payload and timeout_ms = u64::MAX,
+    // locking the full 64 KiB byte_sem unless server caps body_timeout by head_timeout.
+    let mut stalled_streams = Vec::new();
+    for _ in 0..4 {
+      let mut s = atk_client.open_stream().unwrap();
+      let head = encode_header_only(MsgKind::UnaryReq, SVC, M_ECHO, 16 * 1024, Some(u64::MAX));
+      s.send(&head).await.unwrap();
+      stalled_streams.push(s);
+    }
+    sleep(Duration::from_millis(30)).await;
+
+    // Keep the attacker connection alive past head_timeout so idle_timeout cannot mask a bug.
+    let keepalive_cli = atk_client.clone();
+    let _keepalive = spawn_local(async move {
+      for _ in 0..10 {
+        sleep(Duration::from_millis(60)).await;
+        if let Ok(mut ks) = keepalive_cli.open_stream() {
+          let cancel = encode_header_only(MsgKind::Cancel, SVC, M_ECHO, 0, None);
+          let _ = ks.send_and_finish(&cancel).await;
+        }
+      }
+    });
+
+    // Wait past head_timeout (120ms); stalled streams must be evicted and permits reclaimed.
+    sleep(Duration::from_millis(160)).await;
+    let m = srv.metrics();
+    assert_eq!(m.inflight_streams, 0);
+    assert_eq!(m.inflight_bytes, 0);
+
+    // Another independent client must be able to complete a non-empty RPC immediately.
+    let leg_ep = PlainEndpoint::bind(
+      current_net_core(),
+      loopback(),
+      PlainCfg::new(DcidRoute::new(0, 2)).with_mode(PlainMode::Crc32c),
+    )
+    .unwrap();
+    let leg_conn = leg_ep.connect(addr).await.unwrap();
+    let leg_cli = RpcClient::new(leg_conn);
+    let mut s = leg_cli.open_stream().unwrap();
+    write_frame(
+      &mut s,
+      &RpcFrame::new(MsgKind::UnaryReq, SVC, M_ECHO, vec![0xAB; 1024]),
+      true,
+    )
+    .await
+    .unwrap();
+    let resp = timeout(Duration::from_millis(300), read_frame(&mut s))
+      .await
+      .unwrap()
+      .unwrap()
+      .unwrap();
+    assert_eq!(resp.kind, MsgKind::RespOk);
+    assert_eq!(resp.payload, vec![0xAB; 1024]);
+  });
+}
+
+#[test]
+fn hp4_01_valid_max_timeout_request_with_payload_succeeds() {
+  run(async {
+    let ep = PlainEndpoint::bind(
+      current_net_core(),
+      loopback(),
+      PlainCfg::new(DcidRoute::new(0, 0)).with_mode(PlainMode::Crc32c),
+    )
+    .unwrap();
+    let addr = ep.local_addr().unwrap();
+    let srv = Rc::new(RpcServer::with_limits(
+      ep,
+      ServerLimits::default().with_head_timeout(Duration::from_millis(150)),
+    ));
+    let srv_run = Rc::clone(&srv);
+    let _srv_task = spawn_local(async move {
+      let _ = srv_run
+        .serve(AdmissionHandler {
+          hold_dur: Duration::from_millis(5),
+        })
+        .await;
+    });
+
+    let cli_ep = PlainEndpoint::bind(
+      current_net_core(),
+      loopback(),
+      PlainCfg::new(DcidRoute::new(0, 1)).with_mode(PlainMode::Crc32c),
+    )
+    .unwrap();
+    let conn = cli_ep.connect(addr).await.unwrap();
+    let client = RpcClient::new(conn);
+
+    let mut s = client.open_stream().unwrap();
+    let req = RpcFrame::new(MsgKind::UnaryReq, SVC, M_ECHO, b"max-timeout-ok".to_vec())
+      .with_timeout_ms(Some(u64::MAX));
+    write_rpc_frame(&mut s, &req, true).await.unwrap();
+    let resp = timeout(Duration::from_millis(300), read_rpc_frame(&mut s))
+      .await
+      .unwrap()
+      .unwrap()
+      .unwrap();
+    assert_eq!(resp.kind, MsgKind::RespOk);
+    assert_eq!(resp.payload, b"max-timeout-ok");
+  });
+}

@@ -447,7 +447,7 @@ async fn dispatch_stream<D: UdpDriver + 'static, H: RpcHandler<D> + 'static>(
 
   let deadline = head
     .timeout_ms
-    .map(|ms| arrival + Duration::from_millis(ms));
+    .and_then(|ms| arrival.checked_add(Duration::from_millis(ms)));
   if head.timeout_ms == Some(0) || deadline.is_some_and(|d| Instant::now() >= d) {
     state.rejected_expired.set(state.rejected_expired.get() + 1);
     let _ = send_err(
@@ -542,9 +542,7 @@ async fn dispatch_stream<D: UdpDriver + 'static, H: RpcHandler<D> + 'static>(
     let body_timeout = match deadline {
       Some(d) => {
         let now = Instant::now();
-        if d > now {
-          d.duration_since(now)
-        } else {
+        if d <= now {
           drop(permit);
           state.rejected_expired.set(state.rejected_expired.get() + 1);
           let _ = send_err(
@@ -557,6 +555,7 @@ async fn dispatch_stream<D: UdpDriver + 'static, H: RpcHandler<D> + 'static>(
           .await;
           return;
         }
+        head_timeout.min(d.saturating_duration_since(now))
       }
       None => head_timeout,
     };
@@ -573,7 +572,7 @@ async fn dispatch_stream<D: UdpDriver + 'static, H: RpcHandler<D> + 'static>(
       }
       Either::Left(Err(_)) => {
         drop(permit);
-        if deadline.is_some() {
+        if deadline.is_some_and(|d| Instant::now() >= d) {
           state.rejected_expired.set(state.rejected_expired.get() + 1);
           let _ = send_err(
             &mut stream,
