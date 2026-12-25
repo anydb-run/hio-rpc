@@ -223,38 +223,16 @@ impl ConnState {
           ack_eliciting = true;
           self.on_stop_sending(id, code);
         }
-        FrameRef::Owned(Frame::DataBlocked(_)) => {
+        FrameRef::Owned(
+          Frame::DataBlocked(_) | Frame::StreamDataBlocked { .. } | Frame::StreamsBlocked { .. },
+        ) => {
           ack_eliciting = true;
-          if self.conn_recv_max > self.conn_recv_hi {
-            self.ctrl_li.push_back(Frame::MaxData(self.conn_recv_max));
-          }
-        }
-        FrameRef::Owned(Frame::StreamDataBlocked { id, .. }) => {
-          ack_eliciting = true;
-          if let Some(st) = self.stream_map.get(&id) {
-            self.ctrl_li.push_back(Frame::MaxStreamData {
-              id,
-              max: st.recv.max_data,
-            });
-          }
         }
         FrameRef::Owned(Frame::MaxStreams { dir, max }) => {
           ack_eliciting = true;
           if dir == Dir::Bidi && max > self.peer_max_streams_bidi {
             self.peer_max_streams_bidi = max;
             self.streams_blocked_at = None;
-          }
-        }
-        FrameRef::Owned(Frame::StreamsBlocked { dir, limit }) => {
-          ack_eliciting = true;
-          if dir == Dir::Bidi {
-            self.maybe_grant_streams_bidi();
-            if self.local_max_streams_bidi > limit {
-              self.ctrl_li.push_back(Frame::MaxStreams {
-                dir: Dir::Bidi,
-                max: self.local_max_streams_bidi,
-              });
-            }
           }
         }
         FrameRef::Owned(Frame::ConnectionClose { .. }) => {
@@ -434,8 +412,8 @@ impl ConnState {
       self.close_with_error(&Error::FlowControl, now, true);
       return false;
     }
-    if end > prev_hi {
-      let delta = end - prev_hi;
+    let delta = end.saturating_sub(prev_hi);
+    if delta > 0 {
       let Some(new_conn_hi) = self.conn_recv_hi.checked_add(delta) else {
         self.close_with_error(&Error::FlowControl, now, true);
         return false;
@@ -464,6 +442,7 @@ impl ConnState {
           st.recv.asm.final_size = Some(end);
         }
       }
+      self.credit_conn_read(delta);
       self.try_reclaim_stream(id);
       return true;
     }
@@ -509,17 +488,27 @@ impl ConnState {
       self.close_with_error(&Error::FinalSize, now, true);
       return false;
     }
+    if st.recv.reset.is_some() {
+      return true;
+    }
     let delta = final_size.saturating_sub(st.recv.recv_hi);
     if self.conn_recv_hi.saturating_add(delta) > self.conn_recv_max {
       self.close_with_error(&Error::FlowControl, now, true);
       return false;
     }
     self.conn_recv_hi = self.conn_recv_hi.saturating_add(delta);
+    let read_off = st.recv.asm.read_off;
+    let released = if st.recv.stop_sent {
+      delta
+    } else {
+      final_size.saturating_sub(read_off)
+    };
     st.recv.recv_hi = final_size;
     st.recv.asm = Default::default();
     st.recv.asm.final_size = Some(final_size);
     st.recv.reset = Some(code);
     st.recv_waker.wake();
+    self.credit_conn_read(released);
     self.try_reclaim_stream(id);
     true
   }

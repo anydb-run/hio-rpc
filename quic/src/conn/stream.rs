@@ -435,26 +435,18 @@ impl Conn {
   /// Whether a peer-initiated stream index was fully consumed earlier.
   pub(super) fn peer_retired(&self, bidi: bool, index: u64) -> bool {
     if bidi {
-      index < self.retired_bidi_front || self.retired_bidi.contains(&index)
+      self.retired_bidi.contains(index)
     } else {
-      index < self.retired_uni_front || self.retired_uni.contains(&index)
+      self.retired_uni.contains(index)
     }
   }
 
-  /// Records a retired peer stream index and advances the contiguous prefix.
+  /// Records a retired peer stream index in the bounded interval tracker.
   pub(super) fn mark_retired(&mut self, bidi: bool, index: u64) {
-    let (front, set) = if bidi {
-      (&mut self.retired_bidi_front, &mut self.retired_bidi)
+    if bidi {
+      self.retired_bidi.insert(index);
     } else {
-      (&mut self.retired_uni_front, &mut self.retired_uni)
-    };
-    set.insert(index);
-    loop {
-      let next = *front;
-      if !set.remove(&next) {
-        break;
-      }
-      *front = next + 1;
+      self.retired_uni.insert(index);
     }
   }
 

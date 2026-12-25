@@ -33,7 +33,7 @@ use crate::{
   frame::{Dir, Frame},
   packet::{SPACE_CNT, SPACE_DATA, SPACE_HANDSHAKE, SPACE_INITIAL},
   recovery::{MAX_DATAGRAM, Recovery},
-  stream::{Assembler, MAX_SEND_BUF, SendSide, Stream, StreamKind},
+  stream::{Assembler, MAX_SEND_BUF, RetiredSet, SendSide, Stream, StreamKind},
   transport::{MAX_STREAM_CNT, MIN_MAX_UDP, TransportParam},
 };
 
@@ -214,14 +214,10 @@ pub struct Conn {
   pub closed_bidi: u64,
   /// Peer-initiated unidirectional streams fully consumed and retired.
   pub closed_uni: u64,
-  /// Contiguous prefix of retired bidirectional stream indices.
-  retired_bidi_front: u64,
-  /// Contiguous prefix of retired unidirectional stream indices.
-  retired_uni_front: u64,
-  /// Retired bidirectional stream indices above the prefix.
-  retired_bidi: BTreeSet<u64>,
-  /// Retired unidirectional stream indices above the prefix.
-  retired_uni: BTreeSet<u64>,
+  /// Retired peer-initiated bidirectional stream indices.
+  retired_bidi: RetiredSet,
+  /// Retired peer-initiated unidirectional stream indices.
+  retired_uni: RetiredSet,
   /// Bidirectional stream limit currently advertised to the peer.
   pub granted_bidi: u64,
   /// Unidirectional stream limit currently advertised to the peer.
@@ -391,10 +387,8 @@ impl Conn {
       opened_uni: 0,
       closed_bidi: 0,
       closed_uni: 0,
-      retired_bidi_front: 0,
-      retired_uni_front: 0,
-      retired_bidi: BTreeSet::new(),
-      retired_uni: BTreeSet::new(),
+      retired_bidi: RetiredSet::default(),
+      retired_uni: RetiredSet::default(),
       granted_bidi: local_param.initial_max_streams_bidi,
       granted_uni: local_param.initial_max_streams_uni,
       local_param,

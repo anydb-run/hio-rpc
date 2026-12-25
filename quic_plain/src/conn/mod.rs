@@ -17,7 +17,7 @@ use hio_quic_core::{
   frame::{Dir, Frame},
   packet::{SPACE_CNT, SPACE_DATA},
   recovery::{CcMode, Recovery},
-  stream::{RecvSide, SendSide},
+  stream::{RecvSide, RetiredSet, SendSide},
   transport::{MAX_STREAM_CNT, TransportParam},
 };
 use ihash::{HashMap, HashMapExt};
@@ -250,51 +250,6 @@ impl CloseKind {
   }
 }
 
-/// Compact tracker for reclaimed stream sequence numbers of one initiator parity.
-#[derive(Default)]
-pub(crate) struct ReclaimedStreams {
-  /// Contiguous prefix `0..watermark` has been reclaimed.
-  watermark: u64,
-  /// Out-of-order reclaimed sequence numbers `>= watermark`.
-  above: BTreeSet<u64>,
-}
-
-impl ReclaimedStreams {
-  /// Marks `id` as reclaimed.
-  pub(crate) fn insert(&mut self, id: u64) {
-    let seq = id / 4;
-    if seq < self.watermark {
-      return;
-    }
-    if seq == self.watermark {
-      self.watermark += 1;
-      while let Some(&first) = self.above.first() {
-        if first == self.watermark {
-          self.above.pop_first();
-          self.watermark += 1;
-        } else {
-          break;
-        }
-      }
-      return;
-    }
-    self.above.insert(seq);
-  }
-
-  /// Returns `true` if `id` has already been reclaimed.
-  #[inline]
-  pub(crate) fn contains(&self, id: u64) -> bool {
-    let seq = id / 4;
-    seq < self.watermark || self.above.contains(&seq)
-  }
-
-  /// Total number of reclaimed streams of this initiator parity.
-  #[inline]
-  pub(crate) fn count(&self) -> u64 {
-    self.watermark.saturating_add(self.above.len() as u64)
-  }
-}
-
 /// Bidirectional stream state pairing `hio_quic_core` halves with single-owner waiters.
 pub(crate) struct StreamEntry {
   pub(crate) send: SendSide,
@@ -367,8 +322,8 @@ pub(crate) struct ConnState {
   pub(crate) streams_blocked_at: Option<u64>,
   pub(crate) next_bidi_id: u64,
   pub(crate) stream_map: HashMap<u64, StreamEntry>,
-  pub(crate) reclaimed_client: ReclaimedStreams,
-  pub(crate) reclaimed_server: ReclaimedStreams,
+  pub(crate) reclaimed_client: RetiredSet,
+  pub(crate) reclaimed_server: RetiredSet,
   pub(crate) send_ready: VecDeque<u64>,
   pub(crate) conn_blocked_streams: VecDeque<u64>,
   pub(crate) accept_q: VecDeque<u64>,
@@ -439,8 +394,8 @@ impl ConnState {
       // RFC 9000: client-initiated bidi streams = 0, 4, 8...; server = 1, 5, 9...
       next_bidi_id: if is_server { 1 } else { 0 },
       stream_map: HashMap::new(),
-      reclaimed_client: ReclaimedStreams::default(),
-      reclaimed_server: ReclaimedStreams::default(),
+      reclaimed_client: RetiredSet::default(),
+      reclaimed_server: RetiredSet::default(),
       send_ready: VecDeque::new(),
       conn_blocked_streams: VecDeque::new(),
       accept_q: VecDeque::new(),
@@ -539,10 +494,11 @@ impl ConnState {
   /// Returns whether `id` has already been reclaimed.
   #[inline]
   pub(crate) fn is_reclaimed(&self, id: u64) -> bool {
+    let seq = id / 4;
     if (id & 0x1) == 0 {
-      self.reclaimed_client.contains(id)
+      self.reclaimed_client.contains(seq)
     } else {
-      self.reclaimed_server.contains(id)
+      self.reclaimed_server.contains(seq)
     }
   }
 
@@ -562,10 +518,11 @@ impl ConnState {
     } else {
       (id & 0x1) == 1
     };
+    let seq = id / 4;
     if (id & 0x1) == 0 {
-      self.reclaimed_client.insert(id);
+      self.reclaimed_client.insert(seq);
     } else {
-      self.reclaimed_server.insert(id);
+      self.reclaimed_server.insert(seq);
     }
     if peer_initiated {
       self.maybe_grant_streams_bidi();
@@ -609,6 +566,7 @@ impl ConnState {
   pub(crate) fn on_stream_handle_drop(&mut self, id: u64) {
     let mut need_reset = None;
     let mut need_stop = false;
+    let mut released = 0_u64;
     let active = !self.is_closing_or_closed();
     if let Some(st) = self.stream_map.get_mut(&id) {
       st.recv_waker.clear();
@@ -622,7 +580,14 @@ impl ConnState {
         }
         if !st.recv.asm.complete() && !st.recv.stop_sent && st.recv.reset.is_none() {
           st.recv.stop_sent = true;
+          let read_off = st.recv.asm.read_off;
+          let final_size = st.recv.asm.final_size;
+          released = st.recv.recv_hi.saturating_sub(read_off);
+          // Preserve `read_off` and `final_size` so a late RESET_STREAM credits
+          // only newly declared trailing bytes without double counting.
           st.recv.asm = Default::default();
+          st.recv.asm.read_off = read_off;
+          st.recv.asm.final_size = final_size;
           need_stop = true;
         }
       }
@@ -637,7 +602,22 @@ impl ConnState {
     if need_stop {
       self.ctrl_li.push_back(Frame::StopSending { id, code: 0 });
     }
+    self.credit_conn_read(released);
     self.try_reclaim_stream(id);
+  }
+
+  /// Credits `bytes` as freed from receive buffering and emits `MAX_DATA`
+  /// once at least half the connection receive window has been released.
+  pub(crate) fn credit_conn_read(&mut self, bytes: u64) {
+    if bytes == 0 || self.is_closing_or_closed() {
+      return;
+    }
+    self.conn_recv_read = self.conn_recv_read.saturating_add(bytes);
+    let conn_target = self.conn_recv_read.saturating_add(self.cfg.max_data);
+    if conn_target.saturating_sub(self.conn_recv_max) >= self.cfg.max_data / 2 {
+      self.conn_recv_max = conn_target;
+      self.ctrl_li.push_back(Frame::MaxData(conn_target));
+    }
   }
 
   /// Number of live streams currently held in `stream_map`.
@@ -665,12 +645,7 @@ impl ConnState {
     if read_bytes == 0 || self.is_closing_or_closed() {
       return;
     }
-    self.conn_recv_read = self.conn_recv_read.saturating_add(read_bytes);
-    let conn_target = self.conn_recv_read.saturating_add(self.cfg.max_data);
-    if conn_target.saturating_sub(self.conn_recv_max) >= self.cfg.max_data / 2 {
-      self.conn_recv_max = conn_target;
-      self.ctrl_li.push_back(Frame::MaxData(conn_target));
-    }
+    self.credit_conn_read(read_bytes);
     let stream_update = self.stream_map.get_mut(&id).and_then(|st| {
       let target = st.recv.asm.read_off.saturating_add(st.recv.window);
       if target.saturating_sub(st.recv.max_data) >= st.recv.window / 2 {

@@ -3,7 +3,7 @@
 
 use hio_quic_core::{
   error::Error,
-  stream::{Assembler, MAX_SPARSE_CHUNKS},
+  stream::{Assembler, MAX_SPARSE_CHUNKS, RetiredSet},
 };
 
 /// Flow-control window used by the scenario.
@@ -325,4 +325,66 @@ fn ar11_01_promote_wrapped_chunk_skips_past_head_into_tail_slice() {
     let expected = ((idx as u64 * 97 + 13) & 0xFF) as u8;
     assert_eq!(got, expected, "mismatch at offset {idx}");
   }
+}
+
+#[test]
+fn r5l2_22_retired_set_coalesces_ranges_and_bounds_memory() {
+  let mut set = RetiredSet::default();
+
+  // Hold index 0 unretired while retiring 1..=100_000 sequentially.
+  for idx in 1..=100_000_u64 {
+    assert!(set.insert(idx));
+  }
+  assert_eq!(set.front(), 0);
+  assert_eq!(set.count(), 100_000);
+  assert_eq!(set.range_cnt(), 1);
+  assert!(!set.contains(0));
+  assert!(set.contains(1));
+  assert!(set.contains(50_000));
+  assert!(set.contains(100_000));
+  assert!(!set.contains(100_001));
+
+  // Duplicate insertion must remain idempotent.
+  assert!(!set.insert(50_000));
+  assert_eq!(set.count(), 100_000);
+  assert_eq!(set.range_cnt(), 1);
+
+  // Retiring index 0 folds the entire run into the contiguous prefix.
+  assert!(set.insert(0));
+  assert_eq!(set.front(), 100_001);
+  assert_eq!(set.range_cnt(), 0);
+  assert_eq!(set.count(), 100_001);
+  assert!(set.contains(0));
+
+  // Even/odd interleaved insertions must coalesce rather than retain singletons.
+  let base = 100_002_u64;
+  for i in 0..100_u64 {
+    assert!(set.insert(base + i * 2));
+  }
+  assert_eq!(set.range_cnt(), 100);
+  assert_eq!(set.count(), 100_101);
+  assert!(!set.contains(100_001));
+
+  for i in (0..100_u64).rev() {
+    assert!(set.insert(base + i * 2 - 1));
+    assert_eq!(set.range_cnt(), i as usize);
+  }
+  // `100_001` (`i == 0`) bridged `[0, 100_001)` directly with `[100_002, 100_200]`.
+  assert_eq!(set.front(), 100_201);
+  assert_eq!(set.range_cnt(), 0);
+  assert_eq!(set.count(), 100_201);
+  for idx in 0..=100_200_u64 {
+    assert!(set.contains(idx));
+  }
+
+  // Reverse sequential insertion above a gap also coalesces into 1 range, then folds.
+  for idx in (100_202..=200_000_u64).rev() {
+    assert!(set.insert(idx));
+    assert_eq!(set.range_cnt(), 1);
+  }
+  assert!(!set.contains(100_201));
+  assert!(set.insert(100_201));
+  assert_eq!(set.front(), 200_001);
+  assert_eq!(set.range_cnt(), 0);
+  assert_eq!(set.count(), 200_001);
 }

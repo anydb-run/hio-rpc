@@ -12,6 +12,102 @@ use std::collections::{BTreeMap, VecDeque};
 
 use crate::error::{Error, Result};
 
+/// Bounded-node interval tracker for retired stream indices.
+///
+/// Contiguous retired indices below `front` collapse into `[0, front)`, while
+/// out-of-order indices above `front` coalesce into disjoint, non-adjacent
+/// closed `[lo, hi]` ranges so memory scales with the active concurrency
+/// window rather than lifetime stream count.
+#[derive(Default, Debug, Clone, PartialEq, Eq)]
+pub struct RetiredSet {
+  /// Contiguous prefix `[0, front)` of retired indices.
+  front: u64,
+  /// Disjoint, non-adjacent closed intervals `[lo, hi]` with `lo > front`.
+  ranges: BTreeMap<u64, u64>,
+  /// Total number of distinct retired indices.
+  count: u64,
+}
+
+impl RetiredSet {
+  /// Inserts `index`, returning `true` if it was not already retired.
+  pub fn insert(&mut self, index: u64) -> bool {
+    if index < self.front {
+      return false;
+    }
+    if index == self.front {
+      let next_hi = self.ranges.remove(&index.saturating_add(1));
+      self.front = next_hi.unwrap_or(index).saturating_add(1);
+      self.count = self.count.saturating_add(1);
+      return true;
+    }
+    let prev = self
+      .ranges
+      .range(..=index)
+      .next_back()
+      .map(|(&lo, &hi)| (lo, hi));
+    if let Some((_, prev_hi)) = prev
+      && index <= prev_hi
+    {
+      return false;
+    }
+    self.count = self.count.saturating_add(1);
+    let merge_prev = prev.filter(|&(_, prev_hi)| prev_hi.saturating_add(1) == index);
+    let next_hi = index
+      .checked_add(1)
+      .and_then(|next| self.ranges.remove(&next));
+    match (merge_prev, next_hi) {
+      (Some((prev_lo, _)), Some(hi)) => {
+        self.ranges.insert(prev_lo, hi);
+      }
+      (Some((prev_lo, _)), None) => {
+        self.ranges.insert(prev_lo, index);
+      }
+      (None, Some(hi)) => {
+        self.ranges.insert(index, hi);
+      }
+      (None, None) => {
+        self.ranges.insert(index, index);
+      }
+    }
+    true
+  }
+
+  /// Returns `true` when `index` has been retired.
+  #[inline]
+  #[must_use]
+  pub fn contains(&self, index: u64) -> bool {
+    if index < self.front {
+      return true;
+    }
+    self
+      .ranges
+      .range(..=index)
+      .next_back()
+      .is_some_and(|(_, &hi)| index <= hi)
+  }
+
+  /// Contiguous retired prefix upper bound (`[0, front)` are all retired).
+  #[inline]
+  #[must_use]
+  pub const fn front(&self) -> u64 {
+    self.front
+  }
+
+  /// Total number of retired stream indices recorded so far.
+  #[inline]
+  #[must_use]
+  pub const fn count(&self) -> u64 {
+    self.count
+  }
+
+  /// Number of non-adjacent out-of-order intervals currently stored.
+  #[inline]
+  #[must_use]
+  pub fn range_cnt(&self) -> usize {
+    self.ranges.len()
+  }
+}
+
 /// Send buffer ceiling before a writer waits for acknowledgements.
 pub const MAX_SEND_BUF: usize = 1 << 20;
 

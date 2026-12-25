@@ -305,11 +305,15 @@ impl ConnState {
       let mut retry_q = mem::take(&mut self.retry_li[SPACE_DATA]);
       self.pack_frame_queue(&mut retry_q, cap, ctx.scratch, &mut ack_eliciting);
       self.retry_li[SPACE_DATA] = retry_q;
+    }
 
-      let mut ctrl_q = mem::take(&mut self.ctrl_li);
-      self.pack_frame_queue(&mut ctrl_q, cap, ctx.scratch, &mut ack_eliciting);
-      self.ctrl_li = ctrl_q;
+    // Control frames bypass the congestion window so flow-control updates and
+    // stream resets cannot deadlock when the data window is full.
+    let mut ctrl_q = mem::take(&mut self.ctrl_li);
+    self.pack_frame_queue(&mut ctrl_q, cap, ctx.scratch, &mut ack_eliciting);
+    self.ctrl_li = ctrl_q;
 
+    if cwnd_ok {
       self.pack_new_streams(
         cap,
         &mut ctx.scratch.payload,
