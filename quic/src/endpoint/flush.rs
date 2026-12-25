@@ -13,11 +13,11 @@ use crate::error::{Error, Result};
 const FLUSH_CAP: usize = BATCH_CAP;
 
 /// Upper bound on recycled datagram buffers held by one endpoint.
-pub(super) const POOL_CAP: usize = FLUSH_CAP * 4;
+pub const POOL_CAP: usize = FLUSH_CAP * 4;
 
 /// Returns `buf` to the datagram pool unless it already holds [`POOL_CAP`].
 #[inline]
-pub(crate) fn recycle_buf(pool: &mut Vec<Vec<u8>>, mut buf: Vec<u8>) {
+pub fn recycle_buf(pool: &mut Vec<Vec<u8>>, mut buf: Vec<u8>) {
   buf.clear();
   if pool.len() < POOL_CAP {
     pool.push(buf);
@@ -119,7 +119,7 @@ impl<D: UdpDriver> Endpoint<D> {
 }
 
 /// Drops every queued datagram bound for `addr`, recycling its buffer.
-pub(super) fn drop_pending(
+pub fn drop_pending(
   pool: &mut Vec<Vec<u8>>,
   pending: &mut VecDeque<(SocketAddr, Vec<u8>)>,
   addr: SocketAddr,
@@ -135,7 +135,7 @@ pub(super) fn drop_pending(
 
 /// Whether retrying the same datagram may succeed once the socket is ready.
 #[inline]
-pub(super) fn is_transient_send_err(err: &UdpError) -> bool {
+pub fn is_transient_send_err(err: &UdpError) -> bool {
   matches!(
     err,
     UdpError::Io(err) if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted)
@@ -144,6 +144,6 @@ pub(super) fn is_transient_send_err(err: &UdpError) -> bool {
 
 /// Whether the socket rejected a datagram because it exceeds the path MTU.
 #[inline]
-pub(super) fn is_message_too_long(err: &UdpError) -> bool {
+pub fn is_message_too_long(err: &UdpError) -> bool {
   matches!(err, UdpError::Io(err) if err.kind() == ErrorKind::MessageTooLong)
 }

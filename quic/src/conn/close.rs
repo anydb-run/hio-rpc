@@ -79,7 +79,7 @@ impl Conn {
 
   /// Enters `Draining` with a known close cause and disarms open-connection
   /// timers, so only the drain deadline can wake the endpoint.
-  pub(crate) fn enter_drain(&mut self, app: bool, code: u64, reason: String, now: Instant) {
+  pub fn enter_drain(&mut self, app: bool, code: u64, reason: String, now: Instant) {
     self.state = State::Draining;
     self.close = Some(CloseInfo {
       app,

@@ -24,7 +24,7 @@ impl Inner {
 
   /// Feeds one datagram to the matching connection, or starts a connection for
   /// an unknown Initial packet.
-  pub(super) fn on_datagram(&mut self, now: Instant, data: &[u8], from: SocketAddr) {
+  pub fn on_datagram(&mut self, now: Instant, data: &[u8], from: SocketAddr) {
     let Some(first) = data.first().copied() else {
       return;
     };

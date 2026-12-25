@@ -1,37 +1,23 @@
-#[expect(
-  clippy::disallowed_types,
-  reason = "rustls QUIC constructors take a shared Arc<ClientConfig>"
-)]
-use std::sync::Arc;
-use std::time::Duration;
+use std::{
+  net::SocketAddr,
+  time::{Duration, Instant},
+};
 
-use rustls::{ClientConfig, RootCertStore};
-
-use super::*;
-use crate::{
-  config::{ClientCfg, EndpointCfg},
-  crypto::{Side, initial_key_set, provider},
+use hio_quic::{
+  conn::{
+    Conn, State,
+    send::{path_pad, take_buf},
+  },
+  crypto::{Side, initial_key_set},
+  endpoint::flush::recycle_buf,
   error::code,
-  packet,
+  frame::{self, Frame},
+  packet::{self, SPACE_DATA, SPACE_HANDSHAKE, SPACE_INITIAL},
+  stream::Stream,
   varint::Reader,
 };
 
-/// Client policy with a TLS configuration that never dials.
-#[expect(
-  clippy::disallowed_types,
-  reason = "rustls QUIC constructors take a shared Arc<ClientConfig>"
-)]
-fn client_cfg() -> ClientCfg {
-  let tls = ClientConfig::builder_with_provider(Arc::new(provider()))
-    .with_safe_default_protocol_versions()
-    .expect("safe protocol versions")
-    .with_root_certificates(RootCertStore::empty())
-    .with_no_client_auth();
-  ClientCfg {
-    cfg: EndpointCfg::default(),
-    tls: Arc::new(tls),
-  }
-}
+use super::conn_helper::client_cfg;
 
 #[test]
 fn application_space_crypto_is_packed_after_the_handshake() {
@@ -60,8 +46,6 @@ fn application_space_crypto_is_packed_after_the_handshake() {
 
 #[test]
 fn only_streams_with_work_are_queued_and_reaped() {
-  use crate::stream::Stream;
-
   let now = Instant::now();
   let addr = "127.0.0.1:4433".parse().expect("loopback address");
   let mut conn =
@@ -101,8 +85,6 @@ fn only_streams_with_work_are_queued_and_reaped() {
 
 /// Client connection with one send stream blocked by the given limits.
 fn blocked_send(conn_max: u64, stream_max: u64) -> Conn {
-  use crate::stream::Stream;
-
   let now = Instant::now();
   let addr = "127.0.0.1:4433".parse().expect("loopback address");
   let mut conn =

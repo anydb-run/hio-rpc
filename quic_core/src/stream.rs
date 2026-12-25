@@ -55,6 +55,8 @@ impl StreamKind {
 
 const MAX_CHUNK_MERGE_BYTES: usize = 64 * 1024;
 const SHRINK_HEAD_CAP_THRESHOLD: usize = 64 * 1024;
+/// Maximum number of disjoint out-of-order chunks kept in [`Assembler`].
+pub const MAX_SPARSE_CHUNKS: usize = 4096;
 
 /// Received stream bytes as a contiguous head buffer plus sparse non-overlapping
 /// out-of-order chunks, allocating only for bytes actually received.
@@ -106,18 +108,20 @@ impl Assembler {
     if self.buf.is_empty() {
       self.base = self.read_off;
     }
-    self.recv_hi = self.recv_hi.max(end);
     let contig_end = self.base + self.buf.len() as u64;
     if end <= contig_end {
+      self.recv_hi = self.recv_hi.max(end);
       return Ok(());
     }
     let start = offset.max(contig_end);
     let slice = &data[(start - offset) as usize..];
     if start == contig_end {
+      self.recv_hi = self.recv_hi.max(end);
       self.buf.extend_from_slice(slice);
       self.promote_chunks();
     } else {
-      self.insert_sparse(start, slice);
+      self.insert_sparse(start, slice)?;
+      self.recv_hi = self.recv_hi.max(end);
     }
     Ok(())
   }
@@ -146,12 +150,12 @@ impl Assembler {
 
   /// Inserts a strictly out-of-order range `[start, start + data.len())` into
   /// non-overlapping `chunks` without allocating zero-filled holes.
-  fn insert_sparse(&mut self, mut start: u64, mut data: &[u8]) {
+  fn insert_sparse(&mut self, mut start: u64, mut data: &[u8]) -> Result<()> {
     let end = start + data.len() as u64;
     if let Some((&prev_off, prev_buf)) = self.chunks.range(..=start).next_back() {
       let prev_end = prev_off + prev_buf.len() as u64;
       if prev_end >= end {
-        return;
+        return Ok(());
       }
       if prev_end > start {
         let skip = (prev_end - start) as usize;
@@ -172,7 +176,8 @@ impl Assembler {
       };
       if seg_end > start {
         let seg_len = (seg_end - start) as usize;
-        self.push_disjoint_chunk(start, &data[..seg_len]);
+        self.push_disjoint_chunk(start, &data[..seg_len])?;
+        self.recv_hi = self.recv_hi.max(seg_end);
         data = &data[seg_len..];
         start = seg_end;
       }
@@ -185,20 +190,60 @@ impl Assembler {
         start = n_end;
       }
     }
+    Ok(())
   }
 
-  fn push_disjoint_chunk(&mut self, start: u64, slice: &[u8]) {
-    if let Some((&prev_off, prev_buf)) = self.chunks.range(..start).next_back()
-      && prev_off + prev_buf.len() as u64 == start
-      && prev_buf.len().saturating_add(slice.len()) <= MAX_CHUNK_MERGE_BYTES
-      && let Some(prev_mut) = self.chunks.get_mut(&prev_off)
-    {
-      prev_mut.extend_from_slice(slice);
+  fn push_disjoint_chunk(&mut self, start: u64, slice: &[u8]) -> Result<()> {
+    let next_off = start + slice.len() as u64;
+    let merged_prev_len =
+      self
+        .chunks
+        .range(..start)
+        .next_back()
+        .and_then(|(&prev_off, prev_buf)| {
+          let len = prev_buf.len().saturating_add(slice.len());
+          (prev_off + prev_buf.len() as u64 == start && len <= MAX_CHUNK_MERGE_BYTES)
+            .then_some((prev_off, len))
+        });
+    if let Some((prev_off, new_len)) = merged_prev_len {
+      let bridge_next = self
+        .chunks
+        .get(&next_off)
+        .is_some_and(|next_buf| new_len.saturating_add(next_buf.len()) <= MAX_CHUNK_MERGE_BYTES);
+      let next_buf = if bridge_next {
+        self.chunks.remove(&next_off)
+      } else {
+        None
+      };
+      if let Some(prev_mut) = self.chunks.get_mut(&prev_off) {
+        prev_mut.extend_from_slice(slice);
+        if let Some(tail) = next_buf {
+          prev_mut.extend_from_slice(&tail);
+        }
+      }
       self.chunk_bytes += slice.len();
-      return;
+      return Ok(());
+    }
+
+    let can_merge_next = self
+      .chunks
+      .get(&next_off)
+      .is_some_and(|next_buf| slice.len().saturating_add(next_buf.len()) <= MAX_CHUNK_MERGE_BYTES);
+    if can_merge_next && let Some(next_buf) = self.chunks.remove(&next_off) {
+      let mut merged = Vec::with_capacity(slice.len() + next_buf.len());
+      merged.extend_from_slice(slice);
+      merged.extend_from_slice(&next_buf);
+      self.chunk_bytes += slice.len();
+      self.chunks.insert(start, merged);
+      return Ok(());
+    }
+
+    if self.chunks.len() >= MAX_SPARSE_CHUNKS {
+      return Err(Error::FlowControl);
     }
     self.chunk_bytes += slice.len();
     self.chunks.insert(start, slice.to_vec());
+    Ok(())
   }
 
   /// Copies contiguous readable bytes into `out`, returning the count.
@@ -249,6 +294,13 @@ impl Assembler {
   #[inline]
   pub fn buf_len(&self) -> usize {
     self.buf.len() + self.chunk_bytes
+  }
+
+  /// Current number of disjoint out-of-order chunks retained.
+  #[must_use]
+  #[inline]
+  pub fn sparse_chunk_cnt(&self) -> usize {
+    self.chunks.len()
   }
 }
 

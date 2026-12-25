@@ -245,7 +245,7 @@ impl Conn {
   }
 
   /// Registers a peer-initiated stream on first use.
-  pub(super) fn ensure_peer_stream(&mut self, id: u64) -> Result<()> {
+  pub fn ensure_peer_stream(&mut self, id: u64) -> Result<()> {
     if self.stream.contains_key(&id) {
       return Ok(());
     }
@@ -294,7 +294,7 @@ impl Conn {
   }
 
   /// Retires streams whose candidate transition made them reclaimable.
-  pub(crate) fn reap_stream(&mut self) {
+  pub fn reap_stream(&mut self) {
     while let Some(id) = self.done_cand.pop() {
       let done = match self.stream.get_mut(&id) {
         Some(stream) => {
@@ -326,7 +326,7 @@ impl Conn {
   }
 
   /// Marks `id` as possibly reclaimable; `reap_stream` rechecks the full state.
-  pub(super) fn mark_done(&mut self, id: u64) {
+  pub fn mark_done(&mut self, id: u64) {
     if let Some(stream) = self.stream.get_mut(&id)
       && !stream.done_queued
     {
@@ -356,7 +356,7 @@ impl Conn {
   /// Returns `None` when the stream no longer exists, was reset, or the bytes
   /// were already reclaimed. A reset therefore drops every in-flight reference
   /// at replay time instead of forcing a scan of the whole flight table.
-  pub(crate) fn materialize(&self, space: usize, frame: Frame) -> Option<Frame> {
+  pub fn materialize(&self, space: usize, frame: Frame) -> Option<Frame> {
     match frame {
       Frame::StreamRef {
         id,

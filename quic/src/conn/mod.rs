@@ -6,13 +6,13 @@
 //! send. Application handles mutate the same object through the endpoint's
 //! `RefCell`, so every method here can be called synchronously.
 
-mod close;
-mod frame;
-mod handshake;
-mod path;
-mod recv;
-mod send;
-mod stream;
+pub mod close;
+pub mod frame;
+pub mod handshake;
+pub mod path;
+pub mod recv;
+pub mod send;
+pub mod stream;
 
 use std::{
   array::from_fn,
@@ -76,13 +76,13 @@ pub struct ConnStat {
 
 /// Anti-amplification budget of a server that has not validated the client yet.
 #[derive(Debug, Clone, Copy, Default)]
-struct AntiAmp {
+pub struct AntiAmp {
   /// Bytes received from the peer.
-  recv: u64,
+  pub recv: u64,
   /// Bytes sent to the peer.
-  sent: u64,
+  pub sent: u64,
   /// Whether the three-times limit is lifted.
-  validated: bool,
+  pub validated: bool,
 }
 
 impl AntiAmp {
@@ -98,39 +98,46 @@ impl AntiAmp {
 }
 
 /// Address, token and send time of a pending path challenge.
-type PathChallenge = (SocketAddr, [u8; 8], Instant);
+pub type PathChallenge = (SocketAddr, [u8; 8], Instant);
 
 /// How long a path challenge waits for its response before being abandoned.
 pub const PATH_CHALLENGE_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Minimum interval between CONNECTION_CLOSE replies in the Closing state.
-const CLOSE_REPLY_INTERVAL: Duration = Duration::from_millis(25);
+pub const CLOSE_REPLY_INTERVAL: Duration = Duration::from_millis(25);
 
 /// Bounded memory of peer STOP_SENDING codes for streams already reclaimed.
 const STOP_CACHE_MAX: usize = 256;
 
 /// Frames the path-validation queue may hold: one transmit burst, so a single
 /// poll always drains a queue that input filled at any rate.
-const PATH_REPLY_MAX: usize = BURST;
+pub const PATH_REPLY_MAX: usize = BURST;
+
+/// Maximum ACK ranges encoded in a single ACK frame.
+pub const MAX_ACK_RANGES: usize = 32;
+/// Maximum tracked packet numbers in a single receive window.
+pub const MAX_RECV_PN_TRACK: usize = 512;
+/// Maximum distance behind `largest_recv` retained in `recv_pn`.
+pub const MAX_RECV_PN_SPAN: u64 = 2048;
 
 /// Pending path validation.
 #[derive(Debug, Clone, Default)]
-struct PathState {
+pub struct PathState {
   /// Challenge sent to a new address and awaiting a response.
-  challenge: Option<PathChallenge>,
+  pub challenge: Option<PathChallenge>,
 }
 
 /// Reason a connection is shutting down.
 #[derive(Debug, Clone)]
-struct CloseInfo {
+pub struct CloseInfo {
   /// Whether the code is an application error code.
-  app: bool,
+  pub app: bool,
   /// Error code.
-  code: u64,
+  pub code: u64,
   /// Reason phrase.
-  reason: String,
+  pub reason: String,
   /// When the drain completes.
-  deadline: Instant,
+  pub deadline: Instant,
 }
 
 /// One QUIC connection.
@@ -246,15 +253,15 @@ pub struct Conn {
   /// PATH_RESPONSE frames bound for the address their challenge came from.
   pub path_reply: VecDeque<(SocketAddr, Frame)>,
   /// Anti-amplification budget.
-  anti: AntiAmp,
+  pub anti: AntiAmp,
   /// Path validation state.
-  path: PathState,
+  pub path: PathState,
   /// Idle deadline, armed only once the handshake established the connection.
   pub idle_deadline: Option<Instant>,
   /// Handshake deadline.
   pub handshake_deadline: Instant,
   /// Shutdown details.
-  close: Option<CloseInfo>,
+  pub close: Option<CloseInfo>,
   /// Whether the handshake completed.
   pub established: bool,
   /// Negotiated application protocol.
@@ -336,7 +343,7 @@ impl Conn {
   }
 
   /// Builds the parts shared by both roles.
-  fn empty(
+  pub fn empty(
     side: Side,
     cfg: EndpointCfg,
     tls: TlsSession,

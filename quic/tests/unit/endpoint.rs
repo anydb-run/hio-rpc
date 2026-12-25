@@ -11,6 +11,22 @@ use std::{
   time::{Duration, Instant},
 };
 
+#[cfg(not(miri))]
+use hio_quic::varint;
+use hio_quic::{
+  ClientCfg, EndpointCfg, ServerCfg,
+  conn::{Conn, State},
+  crypto::{VERSION_1, provider},
+  dcid::DCID_LEN,
+  endpoint::{
+    flush::{POOL_CAP, drop_pending, is_message_too_long, is_transient_send_err, recycle_buf},
+    inner::{CLOSED_NOTE_MAX, Inner},
+    wake::{ConnEntry, ConnWake, DcidKey},
+  },
+  error::{Error, code},
+  packet,
+  transport::MIN_MAX_UDP,
+};
 use hio_trait::{ErrorKind, IoError};
 use hio_udp::UdpError;
 use rustls::{ClientConfig, RootCertStore};
@@ -18,23 +34,6 @@ use rustls::{ClientConfig, RootCertStore};
 use rustls::{
   ServerConfig,
   pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer},
-};
-
-use super::{
-  flush::{POOL_CAP, drop_pending, is_message_too_long, is_transient_send_err, recycle_buf},
-  inner::{CLOSED_NOTE_MAX, Inner},
-  wake::{ConnEntry, ConnWake, DcidKey},
-};
-#[cfg(not(miri))]
-use crate::varint;
-use crate::{
-  config::{ClientCfg, EndpointCfg, ServerCfg},
-  conn::{Conn, State},
-  crypto::{VERSION_1, provider},
-  dcid::DCID_LEN,
-  error::{Error, code},
-  packet,
-  transport::MIN_MAX_UDP,
 };
 
 #[test]

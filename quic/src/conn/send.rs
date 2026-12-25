@@ -21,7 +21,7 @@ const CRYPTO_HEADER_MAX: usize = 24;
 const CRYPTO_CHUNK_MAX: usize = 1000;
 
 /// Datagrams one connection may emit per poll.
-pub(super) const BURST: usize = 8;
+pub const BURST: usize = 8;
 
 /// A frame smaller than this always fits the reservation arithmetic.
 const MIN_ROOM: usize = 32;
@@ -50,7 +50,7 @@ impl Conn {
   /// Returns whether the [`BURST`] cap stopped the connection with more work
   /// still queued; the endpoint re-arms it immediately instead of waiting for a
   /// timer, since no deadline describes "stream data left to send".
-  pub(crate) fn poll_transmit(
+  pub fn poll_transmit(
     &mut self,
     now: Instant,
     out: &mut Vec<(SocketAddr, Vec<u8>)>,
@@ -336,7 +336,7 @@ impl Conn {
   ///
   /// 1-RTT crypto is legal after the handshake and carries post-handshake
   /// TLS messages such as `NewSessionTicket` (RFC 9000 §12.4).
-  fn pack_crypto(
+  pub fn pack_crypto(
     &mut self,
     space: usize,
     cap: usize,
@@ -405,7 +405,7 @@ impl Conn {
   /// the streams that actually have work rather than the whole stream table.
   /// Bytes are encoded straight from each send buffer and only a
   /// [`Frame::StreamRef`] is recorded for loss recovery.
-  fn pack_stream(&mut self, cap: usize, record: &mut Vec<Frame>, ack_eliciting: &mut bool) {
+  pub fn pack_stream(&mut self, cap: usize, record: &mut Vec<Frame>, ack_eliciting: &mut bool) {
     let conn_max = self.send_max_data;
     let mut conn_avail = conn_max.saturating_sub(self.send_data);
     // One frame per stream per datagram keeps a single large stream from
@@ -558,7 +558,7 @@ impl Conn {
 }
 
 /// Takes a cleared buffer of at least `cap` bytes from the datagram pool.
-fn take_buf(pool: &mut Vec<Vec<u8>>, cap: usize) -> Vec<u8> {
+pub fn take_buf(pool: &mut Vec<Vec<u8>>, cap: usize) -> Vec<u8> {
   match pool.pop() {
     Some(buf) if buf.capacity() >= cap => buf,
     _ => Vec::with_capacity(cap),
@@ -566,7 +566,7 @@ fn take_buf(pool: &mut Vec<Vec<u8>>, cap: usize) -> Vec<u8> {
 }
 
 /// Padding a path-validation datagram must carry (RFC 9000 §8.2.1).
-fn path_pad(frame: &Frame) -> usize {
+pub fn path_pad(frame: &Frame) -> usize {
   if matches!(frame, Frame::PathChallenge(_) | Frame::PathResponse(_)) {
     packet::MIN_INITIAL_DATAGRAM
   } else {
@@ -606,7 +606,3 @@ fn kind_of(space: usize) -> PacketKind {
     _ => PacketKind::Short,
   }
 }
-
-#[cfg(test)]
-#[path = "../../tests/unit/send.rs"]
-mod test;

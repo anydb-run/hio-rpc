@@ -3,7 +3,9 @@ use std::time::{Duration, Instant};
 use hio_quic_core::{
   frame::{AckRange, Frame},
   packet::SPACE_DATA,
-  recovery::{CcEngine, CcMode, CcPhase, CongestionSpi, MAX_DATAGRAM, Recovery, SentPacket},
+  recovery::{
+    CcEngine, CcMode, CcPhase, CongestionSpi, MAX_DATAGRAM, Recovery, SentPacket, advance_cwnd_inc,
+  },
 };
 
 #[test]
@@ -326,4 +328,53 @@ fn rl2_01_rfc9002_rtt_sampling_smooth_ttl_and_detect_lost_no_overflow() {
   );
   // pn <= u64::MAX - 3 (i.e., base_pn..=u64::MAX-3 -> 3 packets) declared lost by packet threshold.
   assert_eq!(outcome.lost.len(), 3);
+}
+
+fn ref_advance_cwnd_inc(mut cwnd: u64, mut cwnd_inc: u64, mss: u64) -> (u64, u64) {
+  while cwnd_inc >= cwnd && cwnd > 0 {
+    cwnd_inc -= cwnd;
+    cwnd = cwnd.saturating_add(mss);
+  }
+  (cwnd, cwnd_inc)
+}
+
+#[test]
+fn r2l2_05_cubic_closed_form_matches_iterative_steps_and_handles_extremes() {
+  let mss = MAX_DATAGRAM;
+  let base_cwnd = 2 * mss;
+
+  for steps in [0_u64, 1, 5, 500, 100_000] {
+    let exact_inc = (u128::from(steps) * u128::from(base_cwnd)
+      + u128::from(mss) * (u128::from(steps) * u128::from(steps.saturating_sub(1)) / 2))
+      as u64;
+    for delta in [-1_i64, 0, 1, 777] {
+      let inc = exact_inc.saturating_add_signed(delta);
+      let expected = ref_advance_cwnd_inc(base_cwnd, inc, mss);
+      let actual = advance_cwnd_inc(base_cwnd, inc, mss);
+      assert_eq!(
+        actual, expected,
+        "mismatch at steps={steps}, delta={delta}, inc={inc}"
+      );
+    }
+  }
+
+  // Test 2*cwnd < mss and large u64::MAX inputs without overflow or slow iteration.
+  assert_eq!(
+    advance_cwnd_inc(100, 10_000, 1200),
+    ref_advance_cwnd_inc(100, 10_000, 1200)
+  );
+  assert_eq!(
+    advance_cwnd_inc(u64::MAX - 500, u64::MAX, 1200),
+    ref_advance_cwnd_inc(u64::MAX - 500, u64::MAX, 1200)
+  );
+  assert_eq!(
+    advance_cwnd_inc(1 << 61, u64::MAX, 1 << 59),
+    ref_advance_cwnd_inc(1 << 61, u64::MAX, 1 << 59)
+  );
+  let (big_cwnd, big_rem) = advance_cwnd_inc(base_cwnd, u64::MAX, mss);
+  assert_eq!((big_cwnd - base_cwnd) % mss, 0);
+  let k = u128::from((big_cwnd - base_cwnd) / mss);
+  let spent = k * u128::from(base_cwnd) + u128::from(mss) * (k * k.saturating_sub(1) / 2);
+  assert_eq!(spent + u128::from(big_rem), u128::from(u64::MAX));
+  assert!(big_rem < big_cwnd);
 }

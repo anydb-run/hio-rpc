@@ -15,11 +15,17 @@ impl Conn {
   /// Records a successfully authenticated packet number and returns whether
   /// the packet arrived out of order.
   ///
-  /// Only an acknowledged packet with an `ack_eliciting` frame arms
-  /// `ack_deadline`; an out-of-order ACK- or PADDING-only packet must not wake
-  /// the endpoint. `ack_base` follows the largest received packet number, which
-  /// is what RFC 9000 section 13.2.5 measures ACK Delay from.
-  pub(super) fn on_packet(&mut self, now: Instant, space: usize, pn: u64) -> bool {
+  /// Only an acknowledged packet with an `ack_eliciting` frame enters
+  /// `recv_pn[space]`, arms `ack_deadline`, or advances `ack_base`.
+  #[cfg(any(test, feature = "test-support"))]
+  pub fn on_packet(&mut self, now: Instant, space: usize, pn: u64) -> bool {
+    self.on_packet_header(now, space, pn).0
+  }
+
+  /// Updates connection liveness and `largest_recv[space]` before decoding
+  /// frames, returning `(out_of_order, new_largest)` without touching
+  /// `recv_pn` or `ack_base`.
+  pub(super) fn on_packet_header(&mut self, now: Instant, space: usize, pn: u64) -> (bool, bool) {
     self.stat.datagram_recv += 1;
     self.last_recv = now;
     self.refresh_idle(now);
@@ -34,11 +40,33 @@ impl Conn {
     let out_of_order = previous.is_some_and(|largest| pn < largest);
     let new_largest = previous.is_none_or(|old| pn > old);
     self.largest_recv[space] = Some(previous.map_or(pn, |old| old.max(pn)));
-    self.recv_pn[space].insert(pn);
-    if space == SPACE_DATA && new_largest {
+    (out_of_order, new_largest)
+  }
+
+  /// Records an ack-eliciting packet number into the bounded `recv_pn` window
+  /// and advances `ack_base` when it is the highest ack-eliciting packet.
+  pub(super) fn record_ack_eliciting_pn(
+    &mut self,
+    now: Instant,
+    space: usize,
+    pn: u64,
+    new_largest: bool,
+  ) {
+    let set = &mut self.recv_pn[space];
+    if space == SPACE_DATA && (new_largest || set.last().is_none_or(|&last| pn > last)) {
       self.ack_base = now;
     }
-    out_of_order
+    set.insert(pn);
+    if let Some(largest) = self.largest_recv[space] {
+      let floor = largest.saturating_sub(MAX_RECV_PN_SPAN);
+      while let Some(&first) = set.first() {
+        if first < floor || set.len() > MAX_RECV_PN_TRACK {
+          set.pop_first();
+        } else {
+          break;
+        }
+      }
+    }
   }
 
   /// Extends the idle deadline after a valid packet.
@@ -48,7 +76,8 @@ impl Conn {
     }
   }
 
-  /// Decodes and dispatches every frame of one authenticated plaintext.
+  /// Decodes and dispatches every frame of one authenticated plaintext,
+  /// returning `true` when at least one frame was ack-eliciting.
   pub(super) fn handle_plaintext(
     &mut self,
     now: Instant,
@@ -56,33 +85,35 @@ impl Conn {
     plain: &[u8],
     from: SocketAddr,
     out_of_order: bool,
-  ) -> Result<()> {
+  ) -> Result<bool> {
     let mut rd = Reader::new(plain);
+    let mut ack_eliciting = false;
     while !rd.is_empty() {
       let frame = frame::decode_ref(&mut rd)?;
-      self.handle_frame_ref(now, space, frame, from, out_of_order)?;
+      ack_eliciting |= self.handle_frame_ref(now, space, frame, from, out_of_order)?;
     }
-    Ok(())
+    Ok(ack_eliciting)
   }
 
   /// Dispatches one borrowed frame, copying STREAM and CRYPTO payload exactly
-  /// once into its reassembly buffer.
-  pub(super) fn handle_frame_ref(
+  /// once into its reassembly buffer, returning `true` if ack-eliciting.
+  fn handle_frame_ref(
     &mut self,
     now: Instant,
     space: usize,
     frame: frame::FrameRef<'_>,
     from: SocketAddr,
     out_of_order: bool,
-  ) -> Result<()> {
+  ) -> Result<bool> {
     match frame {
       frame::FrameRef::Crypto { offset, data } => {
         if matches!(self.state, State::Closing) {
           self.reply_close(now);
-          return Ok(());
+          return Ok(false);
         }
         self.note_ack(now, space, out_of_order);
-        self.handle_crypto(now, space, offset, data)
+        self.handle_crypto(now, space, offset, data)?;
+        Ok(true)
       }
       frame::FrameRef::Stream {
         id,
@@ -92,15 +123,18 @@ impl Conn {
       } => {
         if matches!(self.state, State::Closing) {
           self.reply_close(now);
-          return Ok(());
+          return Ok(false);
         }
         if space != SPACE_DATA {
           return Err(Error::Protocol("frame not allowed in handshake space"));
         }
         self.note_ack(now, space, out_of_order);
-        self.handle_stream(id, offset, fin, data)
+        self.handle_stream(id, offset, fin, data)?;
+        Ok(true)
       }
-      frame::FrameRef::Owned(frame) => self.handle_frame(now, space, frame, from, out_of_order),
+      frame::FrameRef::Owned(frame) => {
+        self.handle_frame_in_pkt(now, space, frame, from, out_of_order)
+      }
     }
   }
 
@@ -114,7 +148,7 @@ impl Conn {
       // deadline matters: otherwise a whole burst would acknowledge only
       // after the first packet's delay and the peer's congestion window could
       // not grow.
-      let immediate = out_of_order || self.recv_pn[space].len() >= 2;
+      let immediate = out_of_order || !self.recv_pn[space].is_empty();
       let deadline = now
         + if immediate {
           Duration::ZERO
@@ -129,7 +163,8 @@ impl Conn {
   }
 
   /// Dispatches one authenticated frame.
-  pub(super) fn handle_frame(
+  #[cfg(any(test, feature = "test-support"))]
+  pub fn handle_frame(
     &mut self,
     now: Instant,
     space: usize,
@@ -137,6 +172,18 @@ impl Conn {
     from: SocketAddr,
     out_of_order: bool,
   ) -> Result<()> {
+    let _ = self.handle_frame_in_pkt(now, space, frame, from, out_of_order)?;
+    Ok(())
+  }
+
+  fn handle_frame_in_pkt(
+    &mut self,
+    now: Instant,
+    space: usize,
+    frame: Frame,
+    from: SocketAddr,
+    out_of_order: bool,
+  ) -> Result<bool> {
     // A Closing connection only answers with CONNECTION_CLOSE; every other
     // frame is discarded and the close is re-armed at a bounded rate.
     if matches!(self.state, State::Closing) {
@@ -149,14 +196,15 @@ impl Conn {
         Frame::Padding | Frame::Ack { .. } => {}
         _ => self.reply_close(now),
       }
-      return Ok(());
+      return Ok(false);
     }
     // RFC 9000 §12.4 Table 3: the handshake spaces carry only PADDING, PING,
     // ACK, CRYPTO and a transport CONNECTION_CLOSE.
     if space != SPACE_DATA && !frame.allowed_in_handshake() {
       return Err(Error::Protocol("frame not allowed in handshake space"));
     }
-    if frame.ack_eliciting() {
+    let ack_eliciting = frame.ack_eliciting();
+    if ack_eliciting {
       self.note_ack(now, space, out_of_order);
     }
     match frame {
@@ -228,7 +276,7 @@ impl Conn {
         self.maybe_discard_space();
       }
     }
-    Ok(())
+    Ok(ack_eliciting)
   }
 
   /// Processes an ACK frame.
@@ -260,7 +308,7 @@ impl Conn {
   }
 
   /// Applies the acknowledgement of one previously sent frame.
-  pub(super) fn on_frame_acked(&mut self, frame: Frame) {
+  pub fn on_frame_acked(&mut self, frame: Frame) {
     let (id, offset, len, fin) = match frame {
       Frame::Stream {
         id,
@@ -286,7 +334,7 @@ impl Conn {
   }
 
   /// Forgets one packet space and everything queued for it.
-  pub(super) fn discard_space(&mut self, space: usize) {
+  pub fn discard_space(&mut self, space: usize) {
     if self.key_li[space].is_none() {
       return;
     }
@@ -301,7 +349,7 @@ impl Conn {
   }
 
   /// Feeds CRYPTO bytes into rustls and drains whatever it produces.
-  pub(super) fn handle_crypto(
+  pub fn handle_crypto(
     &mut self,
     now: Instant,
     space: usize,
@@ -351,13 +399,7 @@ impl Conn {
   }
 
   /// Handles a STREAM frame.
-  pub(super) fn handle_stream(
-    &mut self,
-    id: u64,
-    offset: u64,
-    fin: bool,
-    data: &[u8],
-  ) -> Result<()> {
+  pub fn handle_stream(&mut self, id: u64, offset: u64, fin: bool, data: &[u8]) -> Result<()> {
     if !Self::receivable(id, self.side) {
       return Err(Error::Protocol("STREAM frame in the wrong direction"));
     }
@@ -439,7 +481,7 @@ impl Conn {
   }
 
   /// Handles a RESET_STREAM frame.
-  pub(super) fn handle_reset(&mut self, id: u64, code: u64, final_size: u64) -> Result<()> {
+  pub fn handle_reset(&mut self, id: u64, code: u64, final_size: u64) -> Result<()> {
     if !self.stream.contains_key(&id) {
       let kind = StreamKind::of(id);
       if kind.is_bidi() && self.local_stream_opened(id) {
@@ -500,7 +542,7 @@ impl Conn {
   }
 
   /// Handles a STOP_SENDING frame by resetting our send direction.
-  pub(super) fn handle_stop(&mut self, id: u64, code: u64) -> Result<()> {
+  pub fn handle_stop(&mut self, id: u64, code: u64) -> Result<()> {
     if !self.stream.contains_key(&id) {
       let kind = StreamKind::of(id);
       if kind.client_opened() == self.side.is_client() {

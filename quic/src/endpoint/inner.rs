@@ -28,69 +28,69 @@ use crate::{
 };
 
 /// Close causes retained for handles whose connection state was reclaimed.
-pub(super) const CLOSED_NOTE_MAX: usize = 256;
+pub const CLOSED_NOTE_MAX: usize = 256;
 
 /// Shared state of one endpoint core.
 pub struct Inner {
   /// Connections keyed by endpoint-local id.
   pub conn: HashMap<u64, ConnEntry>,
   /// Connection IDs this endpoint issued, mapped to connection ids.
-  pub(super) cid: HashMap<DcidKey, u64>,
+  pub cid: HashMap<DcidKey, u64>,
   /// Original client-chosen DCIDs of server connections, until the client
   /// adopts the server's source connection ID.
-  pub(super) orig_cid: HashMap<DcidKey, u64>,
+  pub orig_cid: HashMap<DcidKey, u64>,
   /// Peer stateless reset tokens mapped to their connection.
-  pub(super) reset_map: HashMap<[u8; 16], u64>,
+  pub reset_map: HashMap<[u8; 16], u64>,
   /// Next connection id.
-  pub(super) next_id: u64,
+  pub next_id: u64,
   /// First connection waiting for the application to accept it, or [`NO_ID`].
   accept_head: u64,
   /// Last connection waiting for the application to accept it, or [`NO_ID`].
   accept_tail: u64,
   /// Number of connections currently in the accept queue.
   #[cfg(any(test, feature = "test-support"))]
-  pub(super) accept_cnt: usize,
+  pub accept_cnt: usize,
   /// Connections that may have packets to emit, in arrival order.
-  pub(super) ready: VecDeque<u64>,
+  pub ready: VecDeque<u64>,
   /// Per-connection deadlines, `(deadline, timer_seq, id)`.
   pub(super) timers: BinaryHeap<Reverse<TimerEntry>>,
   /// Wake state shared with handles.
   pub notify: ConnNotify,
-  /// Datagrams produced by connections and not yet handed to the socket.
-  pub(super) out: VecDeque<(SocketAddr, Vec<u8>)>,
+  /// Number of connections waiting for acceptance.
+  pub out: VecDeque<(SocketAddr, Vec<u8>)>,
   /// Cleared datagram buffers waiting to be reused by the next emit.
-  pub(super) pool: Vec<Vec<u8>>,
+  pub pool: Vec<Vec<u8>>,
   /// Preprocessed static key for stateless reset tokens.
-  pub(super) reset_key: ResetKey,
+  pub reset_key: ResetKey,
   /// Endpoint policy.
-  pub(super) cfg: EndpointCfg,
+  pub cfg: EndpointCfg,
   /// Validated pool size class matching `cfg.max_udp`.
-  pub(super) udp_size_class: SizeClass,
+  pub udp_size_class: SizeClass,
   /// Client TLS configuration, when this endpoint dials out.
-  pub(super) client: Option<ClientCfg>,
+  pub client: Option<ClientCfg>,
   /// Server TLS configuration, when this endpoint accepts.
-  pub(super) server: Option<ServerCfg>,
+  pub server: Option<ServerCfg>,
   /// Whether a shutdown request was observed.
-  pub(super) draining: bool,
+  pub draining: bool,
   /// Whether new Initial packets may create connections.
-  pub(super) accept_new: bool,
+  pub accept_new: bool,
   /// Deadline at which open connections are forced closed.
-  pub(super) drain_deadline: Option<Instant>,
+  pub drain_deadline: Option<Instant>,
   /// Stateless resets this endpoint recognised, for diagnostics.
   #[cfg(any(test, feature = "test-support"))]
-  pub(crate) reset_hit: u64,
+  pub reset_hit: u64,
   /// Close causes of recently removed connections, for diagnostics.
   #[cfg(any(test, feature = "test-support"))]
-  pub(crate) note_li: VecDeque<String>,
+  pub note_li: VecDeque<String>,
   /// Close causes retained for handles whose connection was already reclaimed.
-  pub(crate) closed_note: HashMap<u64, (bool, u64, String)>,
+  pub closed_note: HashMap<u64, (bool, u64, String)>,
   /// Close-cause ids in insertion order, so the oldest is evicted first.
-  pub(super) closed_order: VecDeque<u64>,
+  pub closed_order: VecDeque<u64>,
 }
 
 impl Inner {
   /// Builds shared state for a client or server endpoint.
-  pub(super) fn new(
+  pub fn new(
     cfg: EndpointCfg,
     client: Option<ClientCfg>,
     server: Option<ServerCfg>,
@@ -136,7 +136,7 @@ impl Inner {
 
   /// Shrinks every connection on `addr` after the socket rejected a datagram
   /// of `rejected` bytes, returning whether the address is now unusable.
-  pub(super) fn shrink_peer(&mut self, addr: SocketAddr, rejected: usize, now: Instant) -> bool {
+  pub fn shrink_peer(&mut self, addr: SocketAddr, rejected: usize, now: Instant) -> bool {
     let hopeless = rejected <= MIN_MAX_UDP as usize;
     let mut shrunk_li = Vec::new();
     for (&id, entry) in &mut self.conn {
@@ -161,7 +161,7 @@ impl Inner {
 
   /// Puts every open connection on `addr` into Draining after a permanent
   /// send error, so a dead path cannot keep the endpoint polling.
-  pub(super) fn drain_peer(&mut self, addr: SocketAddr, reason: &str, now: Instant) {
+  pub fn drain_peer(&mut self, addr: SocketAddr, reason: &str, now: Instant) {
     let mut drained_li = Vec::new();
     for (&id, entry) in &mut self.conn {
       if entry.conn.is_open() && entry.conn.peer_addr() == addr {
@@ -196,7 +196,7 @@ impl Inner {
   }
 
   /// Removes the routing entries of a connection that was just dropped.
-  pub(super) fn unlink(&mut self, local_cid: &[u8], orig_dcid: &[u8], reset_tok: Option<[u8; 16]>) {
+  pub fn unlink(&mut self, local_cid: &[u8], orig_dcid: &[u8], reset_tok: Option<[u8; 16]>) {
     if let Some(key) = DcidKey::new(local_cid) {
       self.cid.remove(&key);
     }
@@ -209,7 +209,7 @@ impl Inner {
   }
 
   /// Records a close cause, evicting the oldest entry when the ring is full.
-  pub(super) fn note_closed(&mut self, id: u64, cause: (bool, u64, String)) {
+  pub fn note_closed(&mut self, id: u64, cause: (bool, u64, String)) {
     if self.closed_order.len() >= CLOSED_NOTE_MAX
       && let Some(old) = self.closed_order.pop_front()
     {
@@ -220,7 +220,7 @@ impl Inner {
   }
 
   /// Appends `id` to the accept queue.
-  pub(super) fn accept_push(&mut self, id: u64) {
+  pub fn accept_push(&mut self, id: u64) {
     let prev = self.accept_tail;
     let Some(entry) = self.conn.get_mut(&id) else {
       return;
@@ -259,7 +259,7 @@ impl Inner {
   }
 
   /// Pops the earliest established server connection.
-  pub(super) fn accept_pop(&mut self) -> Option<(u64, ConnNotify)> {
+  pub fn accept_pop(&mut self) -> Option<(u64, ConnNotify)> {
     loop {
       let id = self.accept_head;
       if id == NO_ID {
@@ -321,7 +321,7 @@ impl Inner {
   }
 
   /// Removes the connections that reached the closed state this iteration.
-  pub(super) fn gc(&mut self, closed: &[u64]) {
+  pub fn gc(&mut self, closed: &[u64]) {
     if closed.is_empty() {
       return;
     }
@@ -353,7 +353,7 @@ impl Inner {
   }
 
   /// Applies a shutdown request: stop accepting and bound the drain.
-  pub(super) fn start_drain(&mut self, now: Instant) {
+  pub fn start_drain(&mut self, now: Instant) {
     if self.draining {
       return;
     }

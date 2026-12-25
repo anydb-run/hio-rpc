@@ -1,11 +1,11 @@
 //! Single-core endpoint: UDP batch receive, async `connect`/`accept`/`run`
 //! loop, and connection lifecycle entry points.
 
-mod demux;
-mod flush;
-mod inner;
-mod timer;
-mod wake;
+pub mod demux;
+pub mod flush;
+pub mod inner;
+pub mod timer;
+pub mod wake;
 
 use std::{
   cell::RefCell,
@@ -319,7 +319,3 @@ impl<D: UdpDriver> Endpoint<D> {
     }
   }
 }
-
-#[cfg(test)]
-#[path = "../../tests/unit/endpoint.rs"]
-mod test;

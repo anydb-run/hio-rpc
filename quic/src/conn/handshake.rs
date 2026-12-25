@@ -118,7 +118,7 @@ impl Conn {
 
   /// Idle timeout negotiated by both endpoints, or `None` when disabled.
   #[inline]
-  pub(super) fn idle_timeout(&self) -> Option<Duration> {
+  pub fn idle_timeout(&self) -> Option<Duration> {
     let local = Duration::from_millis(self.cfg.max_idle_ms);
     let peer = Duration::from_millis(self.peer_param.max_idle_timeout);
     match (local.is_zero(), peer.is_zero()) {

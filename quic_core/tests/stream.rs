@@ -1,7 +1,10 @@
 //! Receive reassembly compaction must stay amortised: consuming a window in
 //! small reads may move each buffered byte only a constant number of times.
 
-use hio_quic_core::{error::Error, stream::Assembler};
+use hio_quic_core::{
+  error::Error,
+  stream::{Assembler, MAX_SPARSE_CHUNKS},
+};
 
 /// Flow-control window used by the scenario.
 const WINDOW: usize = 256 * 1024;
@@ -106,5 +109,73 @@ fn rl2_03_repeated_oob_peaks_drop_memory_to_zero() {
     assert_eq!(asm.buf_len(), 0);
     assert_eq!(asm.readable(), 0);
     off = tail_off + 8;
+  }
+}
+
+#[test]
+fn r2l2_04_sparse_single_byte_fragments_bounded_by_max_sparse_chunks() {
+  let mut asm = Assembler::default();
+  let mut accepted = 0_usize;
+  let mut rejected = 0_usize;
+
+  for idx in 0..100_000_u64 {
+    let offset = 1 + idx * 2;
+    match asm.insert(offset, &[idx as u8], false) {
+      Ok(()) => accepted += 1,
+      Err(Error::FlowControl) => rejected += 1,
+      Err(other) => panic!("unexpected assembler error: {other:?}"),
+    }
+    assert!(
+      asm.sparse_chunk_cnt() <= MAX_SPARSE_CHUNKS,
+      "sparse_chunk_cnt {} exceeded limit {}",
+      asm.sparse_chunk_cnt(),
+      MAX_SPARSE_CHUNKS
+    );
+  }
+
+  assert_eq!(accepted, MAX_SPARSE_CHUNKS);
+  assert_eq!(rejected, 100_000 - MAX_SPARSE_CHUNKS);
+  assert_eq!(asm.buf_len(), MAX_SPARSE_CHUNKS);
+
+  // Contiguous prefix delivery still succeeds at the sparse limit and frees chunks.
+  asm.insert(0, &[0xAA], false).unwrap();
+  assert_eq!(asm.sparse_chunk_cnt(), MAX_SPARSE_CHUNKS - 1);
+  assert_eq!(asm.readable(), 2);
+}
+
+#[test]
+fn r2l2_04_reverse_adjacent_chunks_coalesce_to_single_chunk() {
+  let mut asm = Assembler::default();
+
+  // Reverse delivery of 100 adjacent 16-byte chunks above offset 0 must backward-coalesce into 1 chunk.
+  for i in (1..=100_u64).rev() {
+    let payload = [i as u8; 16];
+    asm.insert(i * 16, &payload, false).unwrap();
+    assert_eq!(
+      asm.sparse_chunk_cnt(),
+      1,
+      "expected 1 coalesced chunk at reverse step {i}, got {}",
+      asm.sparse_chunk_cnt()
+    );
+  }
+  assert_eq!(asm.buf_len(), 1600);
+
+  // Also test bridging an interior gap between two existing chunks.
+  let gap_base = 200 * 16_u64;
+  asm.insert(gap_base, &[0x11; 16], false).unwrap();
+  asm.insert(gap_base + 32, &[0x33; 16], false).unwrap();
+  assert_eq!(asm.sparse_chunk_cnt(), 3);
+  asm.insert(gap_base + 16, &[0x22; 16], false).unwrap();
+  assert_eq!(asm.sparse_chunk_cnt(), 2);
+
+  // Filling [0..16) promotes the entire reverse-coalesced run into contiguous head.
+  asm.insert(0, &[0xEE; 16], false).unwrap();
+  assert_eq!(asm.sparse_chunk_cnt(), 1);
+  assert_eq!(asm.readable(), 1616);
+  let mut out = vec![0_u8; 1616];
+  assert_eq!(asm.read(&mut out), 1616);
+  assert_eq!(&out[..16], &[0xEE; 16]);
+  for i in 1..=100_usize {
+    assert_eq!(&out[i * 16..(i + 1) * 16], &[i as u8; 16]);
   }
 }

@@ -20,7 +20,7 @@ const SEND_RETRY: Duration = Duration::from_micros(500);
 const MIN_WAIT: Duration = Duration::from_micros(50);
 
 /// One scheduled wake-up: `(deadline, timer_seq, connection id)`.
-pub(super) type TimerEntry = (Instant, u64, u64);
+pub type TimerEntry = (Instant, u64, u64);
 
 /// Arms `id` only when its next deadline is earlier than the armed one.
 ///
@@ -73,7 +73,7 @@ impl Inner {
   }
 
   /// Advances timers and collects every datagram connections want to emit.
-  pub(super) fn poll(&mut self, now: Instant, out: &mut Vec<(SocketAddr, Vec<u8>)>) {
+  pub fn poll(&mut self, now: Instant, out: &mut Vec<(SocketAddr, Vec<u8>)>) {
     if let Some(deadline) = self.drain_deadline
       && now >= deadline
     {
@@ -164,7 +164,7 @@ impl Inner {
   ///
   /// Returns `None` when idle so the loop parks with zero timer polling and
   /// wakes directly on packets, handle notifications, or `ShutdownFlag::wait`.
-  pub(super) fn wait_hint(&self, now: Instant, pending: bool) -> Option<Duration> {
+  pub fn wait_hint(&self, now: Instant, pending: bool) -> Option<Duration> {
     let mut wait: Option<Duration> = None;
     let mut arm = |dur: Duration| {
       wait = Some(wait.map_or(dur, |cur| cur.min(dur)));

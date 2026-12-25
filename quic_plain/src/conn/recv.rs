@@ -65,23 +65,30 @@ struct StreamFrameIn<'a> {
 }
 
 impl ConnState {
-  /// Records a received packet number and returns `true` if out of order.
-  fn record_recv_pn(&mut self, space: usize, pn: u64, now: Instant) -> bool {
+  /// Updates `largest_recv[space]` for packet-number decoding and returns
+  /// `(out_of_order, is_new_largest)` without mutating `recv_pn` or `ack_base`.
+  fn note_recv_pn(&mut self, space: usize, pn: u64) -> (bool, bool) {
     let prev = self.largest_recv[space];
-    let out_of_order = match prev {
+    match prev {
       Some(max_pn) if pn > max_pn => {
         self.largest_recv[space] = Some(pn);
-        self.ack_base[space] = now;
-        pn > max_pn + 1
+        (pn > max_pn + 1, true)
       }
-      Some(max_pn) => pn < max_pn,
+      Some(max_pn) => (pn < max_pn, false),
       None => {
         self.largest_recv[space] = Some(pn);
-        self.ack_base[space] = now;
-        false
+        (false, true)
       }
-    };
+    }
+  }
+
+  /// Records an ack-eliciting packet number into the bounded `recv_pn` window
+  /// and advances `ack_base` when it becomes the highest ack-eliciting packet.
+  fn record_ack_eliciting_pn(&mut self, space: usize, pn: u64, now: Instant, is_new_largest: bool) {
     let set = &mut self.recv_pn[space];
+    if is_new_largest || set.last().is_none_or(|&last| pn > last) {
+      self.ack_base[space] = now;
+    }
     set.insert(pn);
     if let Some(largest) = self.largest_recv[space] {
       let floor = largest.saturating_sub(MAX_RECV_PN_SPAN);
@@ -93,7 +100,6 @@ impl ConnState {
         }
       }
     }
-    out_of_order
   }
 
   /// Processes one authenticated 1-RTT short-header packet.
@@ -128,7 +134,7 @@ impl ConnState {
       self.peer_draining = true;
     }
 
-    let out_of_order = self.record_recv_pn(SPACE_DATA, pn, now);
+    let (out_of_order, is_new_largest) = self.note_recv_pn(SPACE_DATA, pn);
     let mut ack_eliciting = false;
     let mut rd = Reader::new(payload);
     while rd.remaining() > 0 {
@@ -262,6 +268,7 @@ impl ConnState {
     }
 
     if ack_eliciting {
+      self.record_ack_eliciting_pn(SPACE_DATA, pn, now, is_new_largest);
       self.ack_pending[SPACE_DATA] = true;
       self.ack_eliciting_since_ack[SPACE_DATA] =
         self.ack_eliciting_since_ack[SPACE_DATA].saturating_add(1);
@@ -272,10 +279,6 @@ impl ConnState {
           .ack_deadline
           .get_or_insert(now + self.cfg.max_ack_delay);
       }
-    } else {
-      // Pure ACK / padding packets do not require acknowledgement and must not
-      // evict ack-eliciting packet numbers from the bounded `recv_pn` window.
-      self.recv_pn[SPACE_DATA].remove(&pn);
     }
   }
 

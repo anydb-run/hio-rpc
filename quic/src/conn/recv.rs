@@ -5,7 +5,7 @@ use std::{array::from_fn, mem, net::SocketAddr, time::Instant};
 
 use rustls::quic::{HeaderProtectionKey, PacketKey};
 
-use super::{Conn, State};
+use super::{Conn, MAX_ACK_RANGES, State};
 use crate::{
   config::ServerCfg,
   crypto::{ResetKey, Side, VERSION_1, initial_key_set, verify_retry},
@@ -16,10 +16,10 @@ use crate::{
 };
 
 /// Largest frame payload carried by one datagram.
-pub(super) const PAYLOAD_CAP: usize = 1150;
+pub const PAYLOAD_CAP: usize = 1150;
 
 /// Hard ceiling on reassembled CRYPTO bytes in one packet space.
-pub(super) const CRYPTO_RECV_MAX: u64 = 64 * 1024;
+pub const CRYPTO_RECV_MAX: u64 = 64 * 1024;
 
 impl Conn {
   /// Feeds one received datagram to the connection.
@@ -27,7 +27,7 @@ impl Conn {
   /// Packets that fail authentication are dropped silently, as RFC 9000 §5.2
   /// requires; a frame that decodes but violates the protocol closes the
   /// connection.
-  pub(crate) fn on_datagram(&mut self, now: Instant, data: &[u8], from: SocketAddr) -> Result<()> {
+  pub fn on_datagram(&mut self, now: Instant, data: &[u8], from: SocketAddr) -> Result<()> {
     if matches!(self.state, State::Closed | State::Draining) {
       return Ok(());
     }
@@ -155,8 +155,7 @@ impl Conn {
     (pn, plain_len): (u64, usize),
   ) -> Result<()> {
     let header_len = packet::payload_off(meta, &self.scratch);
-    let out_of_order = self.on_packet(now, space, pn);
-    let pending_before = self.ack_pending[space];
+    let (out_of_order, new_largest) = self.on_packet_header(now, space, pn);
     // Move the plaintext buffer out of `self` while the borrowed frames point
     // into it; this lets the frame handlers mutate the connection without
     // tripping the borrow checker and keeps STREAM payload zero-copy.
@@ -169,17 +168,15 @@ impl Conn {
       out_of_order,
     );
     self.scratch = scratch;
-    handled?;
+    let ack_eliciting = handled?;
+    if ack_eliciting {
+      self.record_ack_eliciting_pn(now, space, pn, new_largest);
+    }
     if space == SPACE_HANDSHAKE && self.side.is_server() {
       // RFC 9001 §4.9.1: a server only discards Initial keys once it has
       // successfully processed a client Handshake packet. Before that a lost
       // Initial flight must stay retransmittable.
       self.maybe_discard_space();
-    }
-    if !pending_before && !self.ack_pending[space] {
-      // Nothing in this packet needs an acknowledgement; forget the number
-      // so ACK-only traffic cannot grow the received set without bound.
-      self.recv_pn[space].remove(&pn);
     }
     Ok(())
   }
@@ -318,7 +315,7 @@ impl Conn {
   /// Handshake packet. Handshake keys go once the handshake is confirmed.
   /// Abandoned in-flight packets stop counting against the congestion window,
   /// so a late Initial ACK cannot starve the application space's probes.
-  pub(crate) fn maybe_discard_space(&mut self) {
+  pub fn maybe_discard_space(&mut self) {
     let handshake_total = self.crypto_send[SPACE_HANDSHAKE].len() as u64;
     let handshake_packed = self.crypto_sent[SPACE_HANDSHAKE] >= handshake_total;
     // RFC 9001 §4.9.1: discarding Initial keys early on a server makes a lost
@@ -342,7 +339,7 @@ impl Conn {
   }
 
   /// Builds the acknowledgement ranges owed for `space`.
-  pub(crate) fn build_ack(&mut self, now: Instant, space: usize) -> Option<Frame> {
+  pub fn build_ack(&mut self, now: Instant, space: usize) -> Option<Frame> {
     if !self.ack_pending[space] || self.recv_pn[space].is_empty() {
       return None;
     }
@@ -359,13 +356,18 @@ impl Conn {
           range.smallest = pn;
         } else {
           range_li.push(range);
+          if range_li.len() >= MAX_ACK_RANGES {
+            break;
+          }
           range = AckRange {
             smallest: pn,
             largest: pn,
           };
         }
       }
-      range_li.push(range);
+      if range_li.len() < MAX_ACK_RANGES {
+        range_li.push(range);
+      }
     }
     if range_li.is_empty() {
       return None;
@@ -386,7 +388,7 @@ impl Conn {
 
   /// Whether `space` has any reason to emit a packet whose payload is not an
   /// acknowledgement alone.
-  pub(crate) fn has_send_work(&self, now: Instant, space: usize) -> bool {
+  pub fn has_send_work(&self, now: Instant, space: usize) -> bool {
     match space {
       SPACE_INITIAL | SPACE_HANDSHAKE => {
         self.crypto_sent[space] < self.crypto_send[space].len() as u64
@@ -411,7 +413,7 @@ impl Conn {
   }
 
   /// Closes the connection locally after a fatal frame error.
-  pub(crate) fn abort(&mut self, err: &Error, now: Instant) {
+  pub fn abort(&mut self, err: &Error, now: Instant) {
     let code = err.transport_code().unwrap_or(code::INTERNAL_ERROR);
     let reason = err.to_string();
     self.close_transport(code, reason.as_bytes(), now);
@@ -452,7 +454,3 @@ fn try_decrypt(
   let plain = packet::decrypt(pkt, scratch, header_len, pn).ok()?;
   Some((pn, plain.len()))
 }
-
-#[cfg(test)]
-#[path = "../../tests/unit/recv.rs"]
-mod test;

@@ -6,8 +6,6 @@
 //! rustls `rustls-graviola-quic` QUIC keys.
 
 mod config;
-mod conn;
-mod endpoint;
 mod handle;
 
 // The integration suites drive packet protection, frame codecs, recovery and
@@ -33,7 +31,7 @@ macro_rules! reexport_core_test_api {
   )*};
 }
 
-test_api!(crypto, dcid, packet);
+test_api!(conn, crypto, dcid, endpoint, packet);
 reexport_core_test_api!(frame, recovery, stream, transport);
 pub mod error;
 pub use config::{ClientCfg, EndpointCfg, ServerCfg};

@@ -16,7 +16,7 @@ use std::{
 pub use core_state::{
   AckSample, CcConfig, CcPhase, CoreState, HighspeedTuning, LossSample, MSS_BYTE,
 };
-pub use cubic::{INIT_CWND, IntraDcCubic, MAX_DATAGRAM, Pacer};
+pub use cubic::{INIT_CWND, IntraDcCubic, MAX_DATAGRAM, Pacer, advance_cwnd_inc};
 pub use highspeed::WanHighspeed;
 use ihash::HashMap;
 pub use rate::{

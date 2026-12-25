@@ -21,7 +21,7 @@ impl Conn {
   }
 
   /// Marks the peer address validated and resets the path's congestion state.
-  pub(super) fn validate_path(&mut self, addr: SocketAddr, now: Instant) {
+  pub fn validate_path(&mut self, addr: SocketAddr, now: Instant) {
     self.peer_addr = addr;
     self.anti.validated = true;
     self.stat.validated = true;
@@ -39,7 +39,7 @@ impl Conn {
   /// caller closes the connection instead of retrying a size no path can carry.
   /// The congestion window is resized for the new MTU before the path reset,
   /// because the reset preserves the value it finds.
-  pub(crate) fn shrink_path(&mut self, now: Instant) -> bool {
+  pub fn shrink_path(&mut self, now: Instant) -> bool {
     let floor = MIN_MAX_UDP as usize;
     if self.max_dgram <= floor {
       return false;

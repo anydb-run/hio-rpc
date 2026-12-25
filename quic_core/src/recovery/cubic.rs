@@ -259,10 +259,7 @@ impl IntraDcCubic {
         // RFC 9002 §7.3.3: Reno-friendly growth steps by at most 1 MSS per cwnd.
         self.cwnd_inc = self.cwnd_inc.saturating_add(sample.acked_byte);
       }
-      while self.cwnd_inc >= self.core.cwnd && self.core.cwnd > 0 {
-        self.cwnd_inc -= self.core.cwnd;
-        self.core.cwnd = self.core.cwnd.saturating_add(mss_u64);
-      }
+      (self.core.cwnd, self.cwnd_inc) = advance_cwnd_inc(self.core.cwnd, self.cwnd_inc, mss_u64);
     }
     self.core.clamp_cwnd();
     self.pacer.update(self.core.cwnd, self.core.srtt);
@@ -401,4 +398,60 @@ impl CongestionSpi for IntraDcCubic {
   fn in_recovery(&self, sent_at: Instant) -> bool {
     self.recovery_start.is_some_and(|start| sent_at <= start)
   }
+}
+
+/// Advances `(cwnd, cwnd_inc)` in O(1) time without looping, matching the
+/// arithmetic progression `while cwnd_inc >= cwnd { cwnd_inc -= cwnd; cwnd += mss; }`.
+#[must_use]
+pub fn advance_cwnd_inc(mut cwnd: u64, mut cwnd_inc: u64, mss: u64) -> (u64, u64) {
+  if cwnd == 0 || cwnd_inc < cwnd {
+    return (cwnd, cwnd_inc);
+  }
+  if mss == 0 {
+    return (cwnd, cwnd_inc % cwnd);
+  }
+  let c = u128::from(cwnd);
+  let m = u128::from(mss);
+  let inc = u128::from(cwnd_inc);
+  let two_c = 2 * c;
+  let b_abs = two_c.abs_diff(m);
+  let disc = b_abs.checked_mul(b_abs).and_then(|b2| {
+    m.checked_mul(8)
+      .and_then(|m8| m8.checked_mul(inc))
+      .and_then(|p| b2.checked_add(p))
+  });
+  let Some(disc) = disc else {
+    // Only reachable when `cwnd >= 2^60` or `mss >= 2^58`, so <= 65 steps fit in `u64`.
+    for _ in 0..66 {
+      if cwnd_inc < cwnd {
+        break;
+      }
+      cwnd_inc -= cwnd;
+      cwnd = cwnd.saturating_add(mss);
+    }
+    return (cwnd, cwnd_inc);
+  };
+  let root = disc.isqrt();
+  let num = if two_c >= m {
+    root.saturating_sub(b_abs)
+  } else {
+    root + b_abs
+  };
+  let k_fit = num / (2 * m);
+  let max_pre_sat_steps = (u128::from(u64::MAX) - c) / m;
+  let k = k_fit.min(max_pre_sat_steps);
+  let spent = k * c + m * (k * k.saturating_sub(1) / 2);
+  let mut next_cwnd = (c + k * m) as u64;
+  let mut next_inc = (inc - spent) as u64;
+  if k_fit > max_pre_sat_steps {
+    // At most two final steps can occur before `next_cwnd == u64::MAX > next_inc`.
+    for _ in 0..2 {
+      if next_inc < next_cwnd {
+        break;
+      }
+      next_inc -= next_cwnd;
+      next_cwnd = next_cwnd.saturating_add(mss);
+    }
+  }
+  (next_cwnd, next_inc)
 }

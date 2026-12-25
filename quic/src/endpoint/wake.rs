@@ -36,7 +36,7 @@ impl ConnWake {
 
   /// Parks until the next wake bump, unlinking cleanly in O(1) on drop.
   #[inline]
-  pub(crate) async fn wait(&self) {
+  pub async fn wait(&self) {
     self.notify.notified().await;
   }
 
@@ -59,7 +59,7 @@ pub type ConnNotify = Rc<ConnWake>;
 
 /// Connection ID key held entirely on the stack, so demultiplexing a datagram
 /// never allocates. Connection IDs are at most 20 bytes on the wire.
-pub(super) struct DcidKey {
+pub struct DcidKey {
   /// CID bytes padded to the maximum length.
   buf: [u8; packet::MAX_CID_LEN],
   /// Valid prefix of `buf`.
@@ -69,7 +69,7 @@ pub(super) struct DcidKey {
 impl DcidKey {
   /// Copies `cid` into a fixed-size key, or rejects an over-long ID.
   #[inline]
-  pub(super) fn new(cid: &[u8]) -> Option<Self> {
+  pub fn new(cid: &[u8]) -> Option<Self> {
     if cid.len() > packet::MAX_CID_LEN {
       return None;
     }
@@ -131,7 +131,7 @@ pub struct ConnEntry {
 
 impl ConnEntry {
   /// Wraps `conn` with a fresh notification handle and unlinked metadata.
-  pub(super) fn new(conn: Conn) -> Self {
+  pub fn new(conn: Conn) -> Self {
     Self {
       conn,
       notify: Rc::new(ConnWake::default()),
@@ -150,7 +150,7 @@ impl ConnEntry {
   /// A queued connection is already covered, and a delivered one must never
   /// return, so both states exclude the entry.
   #[inline]
-  pub(super) fn wants_accept(&self, is_server: bool) -> bool {
+  pub fn wants_accept(&self, is_server: bool) -> bool {
     is_server
       && !self.accepted
       && !self.conn.accept_queued
