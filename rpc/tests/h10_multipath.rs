@@ -15,13 +15,14 @@ use hio_linux::LinuxDriver as PlatDriver;
 #[cfg(target_os = "macos")]
 use hio_mac::MacDriver as PlatDriver;
 use hio_net::NetCore;
+use hio_quic_core::recovery::PathTelemetry;
 use hio_quic_plain::{
   CcMode, DcidRoute, PlainCfg, PlainConn, PlainEndpoint, PlainEndpointSet, PlainMode, PlainStream,
 };
 use hio_rpc::{
   CallCtx, CallOpts, CallPlan, ERR_OVERLOADED, EcfBlestPathSelector, MAX_PATHS, MsgKind,
-  MultiPathCfg, MultiPathRpcClient, NetClass, PathMeta, Plane, PlaneMask, RpcFrame, RpcHandler,
-  RpcResult, RpcSetServer, SchedMode, send_err, write_frame,
+  MultiPathCfg, MultiPathRpcClient, NetClass, PathMeta, Plane, PlaneMask, RpcConn, RpcErr,
+  RpcFrame, RpcHandler, RpcResult, RpcSetServer, RpcStream, SchedMode, send_err, write_frame,
 };
 use hio_trait::{DriverCfg, UdpDriver};
 use hio_udp::UdpSock;
@@ -648,5 +649,294 @@ fn rv12_02_hedged_failure_preserves_tried_mask_across_fallback() {
     bsrv0.begin_drain();
     bsrv1.begin_drain();
     bsrv2.begin_drain();
+  });
+}
+
+#[derive(Clone)]
+struct FaultRpcConn {
+  peer: SocketAddr,
+  telem: PathTelemetry,
+  delay: Duration,
+  err: RpcErr,
+  calls: Rc<Cell<u32>>,
+}
+
+struct FaultRpcStream {
+  delay: Duration,
+  err: RpcErr,
+  calls: Rc<Cell<u32>>,
+}
+
+impl RpcStream for FaultRpcStream {
+  fn id(&self) -> u64 {
+    1
+  }
+
+  async fn send(&mut self, _data: &[u8]) -> RpcResult<()> {
+    Ok(())
+  }
+
+  async fn finish(&mut self) -> RpcResult<()> {
+    Ok(())
+  }
+
+  async fn send_and_finish(&mut self, _data: &[u8]) -> RpcResult<()> {
+    Ok(())
+  }
+
+  async fn recv_chunk(&mut self, _max_len: usize) -> RpcResult<Vec<u8>> {
+    self.calls.set(self.calls.get() + 1);
+    if !self.delay.is_zero() {
+      sleep(self.delay).await;
+    }
+    Err(self.err.clone())
+  }
+
+  async fn recv_exact(&mut self, _len: usize) -> RpcResult<Vec<u8>> {
+    if !self.delay.is_zero() {
+      sleep(self.delay).await;
+    }
+    Err(self.err.clone())
+  }
+}
+
+impl RpcConn for FaultRpcConn {
+  type Stream = FaultRpcStream;
+
+  fn open_bidi(&self) -> RpcResult<Self::Stream> {
+    Ok(FaultRpcStream {
+      delay: self.delay,
+      err: self.err.clone(),
+      calls: Rc::clone(&self.calls),
+    })
+  }
+
+  fn is_peer_draining(&self) -> bool {
+    false
+  }
+
+  fn is_closed(&self) -> bool {
+    false
+  }
+
+  fn peer_addr(&self) -> SocketAddr {
+    self.peer
+  }
+
+  fn telemetry(&self) -> PathTelemetry {
+    self.telem
+  }
+}
+
+fn fault_conn(
+  port: u16,
+  srtt_us: u32,
+  delay: Duration,
+  err: RpcErr,
+  calls: Rc<Cell<u32>>,
+) -> FaultRpcConn {
+  FaultRpcConn {
+    peer: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port),
+    telem: PathTelemetry {
+      srtt_us,
+      min_rtt_us: srtt_us,
+      bw_bps: 1_000_000_000,
+      cwnd_avail: 65_536,
+      inflight_byte: 0,
+      loss_ppm: 0,
+    },
+    delay,
+    err,
+    calls,
+  }
+}
+
+#[test]
+fn hedged_all_paths_fail_preserves_real_err_and_respects_circuit_open() {
+  run(async {
+    // Case 1: primary and hedge both run concurrently and fail; real error (`Timeout`)
+    // from the last failing path propagates instead of forged `RpcErr::Closed`.
+    let c0 = Rc::new(Cell::new(0_u32));
+    let c1 = Rc::new(Cell::new(0_u32));
+    let cfg = MultiPathCfg {
+      fail_threshold: 2,
+      hedge_delay: Duration::from_millis(2),
+      ..MultiPathCfg::default()
+    };
+    let mp = MultiPathRpcClient::new(cfg, EcfBlestPathSelector::new());
+    let conn0 = fault_conn(
+      9100,
+      1_000,
+      Duration::from_millis(25),
+      RpcErr::Timeout,
+      Rc::clone(&c0),
+    );
+    let conn1 = fault_conn(
+      9101,
+      5_000,
+      Duration::from_millis(5),
+      RpcErr::Overloaded,
+      Rc::clone(&c1),
+    );
+    mp.add_path(
+      PathMeta::new(conn0.peer_addr())
+        .with_planes(PlaneMask::DATA)
+        .with_nic_group(1),
+      conn0,
+    )
+    .unwrap();
+    mp.add_path(
+      PathMeta::new(conn1.peer_addr())
+        .with_planes(PlaneMask::DATA)
+        .with_nic_group(2),
+      conn1,
+    )
+    .unwrap();
+
+    let err = mp
+      .unary_with_plan::<EchoReq, EchoReq>(
+        CallPlan::new(Plane::Data).with_mode(SchedMode::Hedged),
+        SVC,
+        M_ECHO,
+        &EchoReq {
+          seq: 1,
+          data: vec![1_u8; 16],
+        },
+        CallOpts::default().with_timeout(Duration::from_secs(2)),
+      )
+      .await
+      .unwrap_err();
+    assert_eq!(err, RpcErr::Timeout);
+    assert_eq!(c0.get(), 1);
+    assert_eq!(c1.get(), 1);
+
+    // Case 2: primary fails before `hedge_delay` (`Timeout`), then fallback path fails
+    // (`Overloaded`) -> real fallback error propagates instead of `Closed`.
+    let f0 = Rc::new(Cell::new(0_u32));
+    let f1 = Rc::new(Cell::new(0_u32));
+    let cfg_early = MultiPathCfg {
+      fail_threshold: 2,
+      hedge_delay: Duration::from_millis(30),
+      ..MultiPathCfg::default()
+    };
+    let mp_early = MultiPathRpcClient::new(cfg_early, EcfBlestPathSelector::new());
+    let early0 = fault_conn(9200, 1_000, Duration::ZERO, RpcErr::Timeout, Rc::clone(&f0));
+    let early1 = fault_conn(
+      9201,
+      5_000,
+      Duration::from_millis(2),
+      RpcErr::Overloaded,
+      Rc::clone(&f1),
+    );
+    mp_early
+      .add_path(
+        PathMeta::new(early0.peer_addr())
+          .with_planes(PlaneMask::DATA)
+          .with_nic_group(1),
+        early0,
+      )
+      .unwrap();
+    mp_early
+      .add_path(
+        PathMeta::new(early1.peer_addr())
+          .with_planes(PlaneMask::DATA)
+          .with_nic_group(2),
+        early1,
+      )
+      .unwrap();
+
+    let err_early = mp_early
+      .unary_with_plan::<EchoReq, EchoReq>(
+        CallPlan::new(Plane::Data).with_mode(SchedMode::Hedged),
+        SVC,
+        M_ECHO,
+        &EchoReq {
+          seq: 2,
+          data: vec![2_u8; 16],
+        },
+        CallOpts::default().with_timeout(Duration::from_secs(2)),
+      )
+      .await
+      .unwrap_err();
+    assert_eq!(err_early, RpcErr::Overloaded);
+    assert_eq!(f0.get(), 1);
+    assert_eq!(f1.get(), 1);
+
+    // Case 3: once both paths enter `CircuitOpen`, no healthy candidate exists -> `RpcErr::Closed`.
+    let o0 = Rc::new(Cell::new(0_u32));
+    let o1 = Rc::new(Cell::new(0_u32));
+    let cfg_open = MultiPathCfg {
+      fail_threshold: 1,
+      hedge_delay: Duration::from_millis(2),
+      circuit_base_backoff: Duration::from_secs(5),
+      ..MultiPathCfg::default()
+    };
+    let mp_open = MultiPathRpcClient::new(cfg_open, EcfBlestPathSelector::new());
+    let open0 = fault_conn(
+      9300,
+      1_000,
+      Duration::from_millis(5),
+      RpcErr::Overloaded,
+      Rc::clone(&o0),
+    );
+    let open1 = fault_conn(
+      9301,
+      5_000,
+      Duration::from_millis(2),
+      RpcErr::Overloaded,
+      Rc::clone(&o1),
+    );
+    mp_open
+      .add_path(
+        PathMeta::new(open0.peer_addr())
+          .with_planes(PlaneMask::DATA)
+          .with_nic_group(1),
+        open0,
+      )
+      .unwrap();
+    mp_open
+      .add_path(
+        PathMeta::new(open1.peer_addr())
+          .with_planes(PlaneMask::DATA)
+          .with_nic_group(2),
+        open1,
+      )
+      .unwrap();
+
+    // Trip both circuits cleanly with the first hedged call.
+    let first_err = mp_open
+      .unary_with_plan::<EchoReq, EchoReq>(
+        CallPlan::new(Plane::Data).with_mode(SchedMode::Hedged),
+        SVC,
+        M_ECHO,
+        &EchoReq {
+          seq: 3,
+          data: vec![3_u8; 16],
+        },
+        CallOpts::default().with_timeout(Duration::from_secs(2)),
+      )
+      .await
+      .unwrap_err();
+    assert_eq!(first_err, RpcErr::Overloaded);
+    assert_eq!(o0.get(), 1);
+    assert_eq!(o1.get(), 1);
+
+    // Next call sees every path in `CircuitOpen` -> must return `RpcErr::Closed` without probing.
+    let open_err = mp_open
+      .unary_with_plan::<EchoReq, EchoReq>(
+        CallPlan::new(Plane::Data).with_mode(SchedMode::Hedged),
+        SVC,
+        M_ECHO,
+        &EchoReq {
+          seq: 4,
+          data: vec![4_u8; 16],
+        },
+        CallOpts::default().with_timeout(Duration::from_secs(2)),
+      )
+      .await
+      .unwrap_err();
+    assert_eq!(open_err, RpcErr::Closed);
+    assert_eq!(o0.get(), 1);
+    assert_eq!(o1.get(), 1);
   });
 }

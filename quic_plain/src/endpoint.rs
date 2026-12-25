@@ -5,6 +5,7 @@ use std::{
   cmp::Reverse,
   collections::{BinaryHeap, VecDeque},
   net::SocketAddr,
+  pin::pin,
   rc::Rc,
   time::{Duration, Instant},
 };
@@ -38,6 +39,10 @@ use crate::{
 
 /// Maximum sleep wait between transmit loop polls when idle.
 const MAX_IDLE_WAIT: Duration = Duration::from_secs(60);
+/// Maximum consecutive UDP recv failures before closing the endpoint.
+const RECV_FAIL_MAX: u32 = 10;
+/// Maximum exponential backoff delay between transient UDP recv errors.
+const RECV_BACKOFF_MAX: Duration = Duration::from_millis(64);
 
 /// Scheduled wake-up entry: `(deadline, timer_seq, dcid)`.
 type TimerEntry = (Instant, u64, [u8; DCID_LEN]);
@@ -64,6 +69,7 @@ pub(crate) struct EndpointInner<D: UdpDriver> {
   accept_notify: WaitNotify,
   tx_dirty: Cell<bool>,
   tx_notify: hio_sync::Notify,
+  rx_stop: hio_sync::Notify,
 }
 
 impl<D: UdpDriver + 'static> EndpointInner<D> {
@@ -71,6 +77,15 @@ impl<D: UdpDriver + 'static> EndpointInner<D> {
   pub(crate) fn notify_tx(&self) {
     self.tx_dirty.set(true);
     self.tx_notify.notify_waiter_li();
+  }
+
+  /// Marks this endpoint closed and wakes receive, transmit, and accept loops.
+  #[inline]
+  fn mark_closed(&self) {
+    self.closed.set(true);
+    self.rx_stop.notify_waiter_li();
+    self.accept_notify.wake_all();
+    self.notify_tx();
   }
 
   /// Arms `dcid` only when its next deadline is earlier than the armed slot.
@@ -428,8 +443,7 @@ impl<D: UdpDriver> Drop for PlainEndpoint<D> {
     self.inner.accept_q.borrow_mut().clear();
     self.inner.accept_notify.wake_all();
     if self.inner.conn_map.borrow().is_empty() {
-      self.inner.closed.set(true);
-      self.inner.notify_tx();
+      self.inner.mark_closed();
       if let Some(rx) = self.rx_task.take() {
         rx.abort();
       }
@@ -477,6 +491,7 @@ impl<D: UdpDriver + 'static> PlainEndpoint<D> {
       accept_notify: WaitNotify::default(),
       tx_dirty: Cell::new(false),
       tx_notify: hio_sync::Notify::new(),
+      rx_stop: hio_sync::Notify::new(),
     });
 
     let rx_inner = Rc::clone(&inner);
@@ -484,13 +499,39 @@ impl<D: UdpDriver + 'static> PlainEndpoint<D> {
       let mut recv_batch =
         UdpRecvBatch::from_net_pool(rx_inner.sock.net_core().pool(), BATCH_CAP, recv_class);
       let mut scratch = Vec::with_capacity(cfg.max_udp.max(1500));
+      let mut recv_fail = 0_u32;
+      let mut backoff = Duration::from_millis(1);
       loop {
         if rx_inner.closed.get() {
           break;
         }
         let (res, mut batch) = rx_inner.sock.recv_batch(recv_batch).await;
-        let Ok(cnt) = res else {
-          break;
+        let cnt = match res {
+          Ok(cnt) => {
+            recv_fail = 0;
+            backoff = Duration::from_millis(1);
+            cnt
+          }
+          Err(_) => {
+            batch.reset();
+            recv_batch = batch;
+            if rx_inner.closed.get() {
+              break;
+            }
+            recv_fail = recv_fail.saturating_add(1);
+            if recv_fail >= RECV_FAIL_MAX {
+              rx_inner.mark_closed();
+              break;
+            }
+            let mut stop = pin!(rx_inner.rx_stop.notified());
+            stop.as_mut().enable();
+            if rx_inner.closed.get() {
+              break;
+            }
+            let _ = select(sleep(backoff), stop).await;
+            backoff = (backoff * 2).min(RECV_BACKOFF_MAX);
+            continue;
+          }
         };
         let now = Instant::now();
         let mut seg_total = 0_u64;
@@ -539,7 +580,7 @@ impl<D: UdpDriver + 'static> PlainEndpoint<D> {
           && tx_inner.conn_map.borrow().is_empty()
           && out.is_empty()
         {
-          tx_inner.closed.set(true);
+          tx_inner.mark_closed();
           break;
         }
         if more {

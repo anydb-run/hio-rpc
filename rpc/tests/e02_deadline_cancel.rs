@@ -145,7 +145,7 @@ impl<D: UdpDriver + 'static> RpcHandler<D> for E02Handler {
           IdemBegin::Cached(IdemOutcome::Err { code, msg }) => {
             return send_err(&mut stream, SVC, M_WRITE_IDEM, code, &msg).await;
           }
-          IdemBegin::InFlight(waiter) => match waiter.await {
+          IdemBegin::InFlight(waiter) => match waiter.wait().await {
             Some(IdemOutcome::Ok(bytes)) => bytes,
             Some(IdemOutcome::Err { code, msg }) => {
               return send_err(&mut stream, SVC, M_WRITE_IDEM, code, &msg).await;

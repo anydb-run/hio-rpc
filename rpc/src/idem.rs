@@ -2,11 +2,8 @@
 
 use std::{
   cell::RefCell,
-  future::Future,
-  mem,
-  pin::{Pin, pin},
+  pin::pin,
   rc::Rc,
-  task::{Context, Poll},
   time::{Duration, Instant},
 };
 
@@ -65,8 +62,14 @@ pub enum IdemState {
   Done(IdemOutcome),
 }
 
+struct Attempt {
+  notify: Notify,
+  // `None` = still executing, `Some(None)` = guard dropped, `Some(Some(o))` = committed.
+  outcome: RefCell<Option<Option<IdemOutcome>>>,
+}
+
 enum EntryState {
-  InFlight { notify: Rc<Notify> },
+  InFlight { attempt: Rc<Attempt> },
   Done(IdemOutcome),
 }
 
@@ -182,6 +185,7 @@ pub enum IdemBegin {
 pub struct IdemGuard {
   inner: Rc<RefCell<IdemInner>>,
   key: u64,
+  attempt: Rc<Attempt>,
   committed: bool,
 }
 
@@ -190,27 +194,20 @@ impl IdemGuard {
   pub fn commit(mut self, outcome: IdemOutcome) {
     self.committed = true;
     let now = Instant::now();
-    let notify = {
+    *self.attempt.outcome.borrow_mut() = Some(Some(outcome.clone()));
+    {
       let mut inner = self.inner.borrow_mut();
       let exp = now + inner.ttl;
-      let Some(&idx) = inner.entries.get(&self.key) else {
-        return;
-      };
-      let notify = match inner.slab.get_mut(idx) {
-        Some(entry) if matches!(entry.state, EntryState::InFlight { .. }) => {
-          entry.expires_at = exp;
-          let prev = mem::replace(&mut entry.state, EntryState::Done(outcome));
-          match prev {
-            EntryState::InFlight { notify } => notify,
-            EntryState::Done(_) => return,
-          }
-        }
-        _ => return,
-      };
-      inner.push_done_tail(idx);
-      notify
-    };
-    notify.notify_waiter_li();
+      if let Some(&idx) = inner.entries.get(&self.key)
+        && let Some(entry) = inner.slab.get_mut(idx)
+        && matches!(entry.state, EntryState::InFlight { .. })
+      {
+        entry.expires_at = exp;
+        entry.state = EntryState::Done(outcome);
+        inner.push_done_tail(idx);
+      }
+    }
+    self.attempt.notify.notify_waiter_li();
   }
 }
 
@@ -219,69 +216,33 @@ impl Drop for IdemGuard {
     if self.committed {
       return;
     }
-    let notify = {
+    {
       let mut inner = self.inner.borrow_mut();
-      let Some(idx) = inner.entries.remove(&self.key) else {
-        return;
-      };
-      match inner.slab.remove(idx) {
-        Some(Entry {
-          state: EntryState::InFlight { notify },
-          ..
-        }) => Some(notify),
-        _ => None,
+      if let Some(idx) = inner.entries.remove(&self.key) {
+        let _ = inner.slab.remove(idx);
       }
-    };
-    if let Some(notify) = notify {
-      notify.notify_waiter_li();
     }
+    *self.attempt.outcome.borrow_mut() = Some(None);
+    self.attempt.notify.notify_waiter_li();
   }
 }
-
-type IdemWaitFut = Pin<Box<dyn Future<Output = Option<IdemOutcome>>>>;
 
 /// Cancel-safe waiter for an in-flight idempotent execution.
 pub struct IdemWait {
-  fut: IdemWaitFut,
+  attempt: Rc<Attempt>,
 }
 
 impl IdemWait {
-  fn new(inner: Rc<RefCell<IdemInner>>, key: u64, notify: Rc<Notify>) -> Self {
-    let fut = Box::pin(async move {
-      loop {
-        let mut notified = pin!(notify.notified());
-        notified.as_mut().enable();
-        {
-          let inner_ref = inner.borrow();
-          match inner_ref
-            .entries
-            .get(&key)
-            .and_then(|&idx| inner_ref.slab.get(idx))
-          {
-            None => return None,
-            Some(Entry {
-              state: EntryState::Done(outcome),
-              ..
-            }) => return Some(outcome.clone()),
-            Some(Entry {
-              state: EntryState::InFlight { .. },
-              ..
-            }) => {}
-          }
-        }
-        notified.await;
+  /// Waits until the owning in-flight attempt commits or drops.
+  pub async fn wait(self) -> Option<IdemOutcome> {
+    loop {
+      let mut notified = pin!(self.attempt.notify.notified());
+      notified.as_mut().enable();
+      if let Some(outcome) = self.attempt.outcome.borrow().clone() {
+        return outcome;
       }
-    });
-    Self { fut }
-  }
-}
-
-impl Future for IdemWait {
-  type Output = Option<IdemOutcome>;
-
-  #[inline]
-  fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-    self.fut.as_mut().poll(cx)
+      notified.await;
+    }
   }
 }
 
@@ -316,21 +277,23 @@ impl IdemTable {
     {
       return match &entry.state {
         EntryState::Done(outcome) => IdemBegin::Cached(outcome.clone()),
-        EntryState::InFlight { notify } => IdemBegin::InFlight(IdemWait::new(
-          Rc::clone(&self.inner),
-          key,
-          Rc::clone(notify),
-        )),
+        EntryState::InFlight { attempt } => IdemBegin::InFlight(IdemWait {
+          attempt: Rc::clone(attempt),
+        }),
       };
     }
     if inner.entries.len() >= inner.max_entries && !inner.evict_one_done() {
       return IdemBegin::Full;
     }
     let exp = now + inner.ttl;
+    let attempt = Rc::new(Attempt {
+      notify: Notify::new(),
+      outcome: RefCell::new(None),
+    });
     let idx = inner.slab.insert(Entry {
       key,
       state: EntryState::InFlight {
-        notify: Rc::new(Notify::new()),
+        attempt: Rc::clone(&attempt),
       },
       expires_at: exp,
       done_prev: NONE_IDX,
@@ -340,6 +303,7 @@ impl IdemTable {
     IdemBegin::Execute(IdemGuard {
       inner: Rc::clone(&self.inner),
       key,
+      attempt,
       committed: false,
     })
   }

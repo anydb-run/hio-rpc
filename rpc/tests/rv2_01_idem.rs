@@ -103,7 +103,7 @@ fn waiter_cancel_and_drop_10000_times_completes_cleanly_and_wakes_real_waiter() 
       IdemBegin::InFlight(w) => w,
       _ => panic!("expected InFlight"),
     };
-    let mut fut = pin!(waiter);
+    let mut fut = pin!(waiter.wait());
     assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Pending));
   }
   assert!(started.elapsed() < Duration::from_millis(500));
@@ -113,7 +113,7 @@ fn waiter_cancel_and_drop_10000_times_completes_cleanly_and_wakes_real_waiter() 
     IdemBegin::InFlight(w) => w,
     _ => panic!("expected InFlight"),
   };
-  let mut live_fut = pin!(live);
+  let mut live_fut = pin!(live.wait());
   assert!(matches!(live_fut.as_mut().poll(&mut cx), Poll::Pending));
 
   guard.commit(IdemOutcome::Ok(vec![7, 8, 9]));
@@ -121,4 +121,67 @@ fn waiter_cancel_and_drop_10000_times_completes_cleanly_and_wakes_real_waiter() 
     live_fut.as_mut().poll(&mut cx),
     Poll::Ready(Some(IdemOutcome::Ok(vec![7, 8, 9])))
   );
+}
+
+#[test]
+fn waiter_across_abort_and_reacquire_resolves_to_none_without_hanging() {
+  let table = IdemTable::new(8, Duration::from_secs(60));
+  let guard_a = match table.begin(42) {
+    IdemBegin::Execute(g) => g,
+    _ => panic!("expected Execute for A"),
+  };
+  let waiter_b = match table.begin(42) {
+    IdemBegin::InFlight(w) => w,
+    _ => panic!("expected InFlight for B"),
+  };
+
+  let waker = Waker::noop();
+  let mut cx = Context::from_waker(waker);
+  let mut fut_b = pin!(waiter_b.wait());
+  assert!(matches!(fut_b.as_mut().poll(&mut cx), Poll::Pending));
+
+  // A aborts (drops guard), and C immediately starts a fresh InFlight attempt on key 42
+  // before B gets polled again. B must observe A's abort (`None`) rather than waiting on C.
+  drop(guard_a);
+  let guard_c = match table.begin(42) {
+    IdemBegin::Execute(g) => g,
+    _ => panic!("expected Execute for C"),
+  };
+
+  assert_eq!(fut_b.as_mut().poll(&mut cx), Poll::Ready(None));
+  drop(guard_c);
+}
+
+#[test]
+fn waiter_across_commit_evict_and_reacquire_resolves_original_outcome() {
+  let table = IdemTable::new(1, Duration::from_secs(60));
+  let guard_a = match table.begin(7) {
+    IdemBegin::Execute(g) => g,
+    _ => panic!("expected Execute for A"),
+  };
+  let waiter_b = match table.begin(7) {
+    IdemBegin::InFlight(w) => w,
+    _ => panic!("expected InFlight for B"),
+  };
+
+  let waker = Waker::noop();
+  let mut cx = Context::from_waker(waker);
+  let mut fut_b = pin!(waiter_b.wait());
+  assert!(matches!(fut_b.as_mut().poll(&mut cx), Poll::Pending));
+
+  // A commits, then key 8 evicts key 7's Done entry, then key 7 is re-acquired as C InFlight
+  // (evicting key 8) before B is polled again. B must resolve immediately with A's outcome.
+  let expected = IdemOutcome::Ok(vec![11, 22, 33]);
+  guard_a.commit(expected.clone());
+  match table.begin(8) {
+    IdemBegin::Execute(g8) => g8.commit(IdemOutcome::Ok(vec![88])),
+    _ => panic!("expected Execute for evictor key 8"),
+  }
+  let guard_c = match table.begin(7) {
+    IdemBegin::Execute(g) => g,
+    _ => panic!("expected Execute for C re-acquiring key 7"),
+  };
+
+  assert_eq!(fut_b.as_mut().poll(&mut cx), Poll::Ready(Some(expected)));
+  drop(guard_c);
 }
