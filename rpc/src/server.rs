@@ -1,26 +1,27 @@
 //! Per-core `!Send` RPC server with stream/byte limits, deadline checks, and execution cancel.
 
 use std::{
-  cell::RefCell,
-  collections::VecDeque,
+  cell::{Cell, RefCell},
   future::Future,
+  mem,
   net::SocketAddr,
-  pin::Pin,
   rc::Rc,
-  task::{Context, Poll, Waker},
   time::{Duration, Instant},
 };
 
-use hio_exec::{Either, JoinHandle, select, sleep, spawn_local};
+use hio_exec::{Either, select, sleep, spawn_local};
 use hio_quic_core::error::Error as QuicErr;
 use hio_quic_plain::{
   EndpointCaps, EndpointStats, PlainConn, PlainEndpoint, PlainEndpointSet, PlainStream,
+};
+use hio_sync::{
+  AbortSource, AbortToken, MAX_PERMIT, Semaphore, SemaphorePermit, acquire_pair, try_acquire_pair,
 };
 use hio_trait::UdpDriver;
 use ihash::{HashMap, HashMapExt};
 
 use crate::{
-  ctx::{CallCtx, CancelHandle, CancelToken},
+  ctx::CallCtx,
   error::{ERR_CANCELED, ERR_DEADLINE_EXCEEDED, ERR_OVERLOADED, RpcErr, RpcResult},
   frame::{MsgKind, RpcFrame, read_frame_limited, write_frame},
 };
@@ -94,139 +95,104 @@ pub struct ServerMetrics {
   pub canceled_mid_flight: u64,
 }
 
-struct Waiter {
-  bytes: usize,
-  waker: Option<Waker>,
-  granted: bool,
-}
-
 struct ServerState {
   limits: ServerLimits,
-  metrics: ServerMetrics,
-  next_waiter_id: u64,
-  queue: VecDeque<u64>,
-  waiters: HashMap<u64, Waiter>,
+  stream_sem: Semaphore,
+  byte_sem: Semaphore,
+  inflight_streams: Cell<usize>,
+  queued_streams: Cell<usize>,
+  inflight_bytes: Cell<usize>,
+  active_conn_tasks: Cell<usize>,
+  rejected_expired: Cell<u64>,
+  rejected_overloaded: Cell<u64>,
+  canceled_mid_flight: Cell<u64>,
 }
 
 impl ServerState {
   fn new(limits: ServerLimits) -> Self {
     Self {
       limits,
-      metrics: ServerMetrics::default(),
-      next_waiter_id: 1,
-      queue: VecDeque::new(),
-      waiters: HashMap::new(),
+      stream_sem: Semaphore::new(limits.max_inflight_streams.min(MAX_PERMIT)),
+      byte_sem: Semaphore::new(limits.max_inflight_bytes.min(MAX_PERMIT)),
+      inflight_streams: Cell::new(0),
+      queued_streams: Cell::new(0),
+      inflight_bytes: Cell::new(0),
+      active_conn_tasks: Cell::new(0),
+      rejected_expired: Cell::new(0),
+      rejected_overloaded: Cell::new(0),
+      canceled_mid_flight: Cell::new(0),
     }
   }
 
-  fn can_admit(&self, bytes: usize) -> bool {
-    if bytes > self.limits.max_inflight_bytes {
-      return false;
-    }
-    self.metrics.inflight_streams < self.limits.max_inflight_streams
-      && self.metrics.inflight_bytes.saturating_add(bytes) <= self.limits.max_inflight_bytes
-  }
-
-  fn wake_next(&mut self) {
-    while let Some(&id) = self.queue.front() {
-      let Some(waiter) = self.waiters.get(&id) else {
-        self.queue.pop_front();
-        continue;
-      };
-      if !self.can_admit(waiter.bytes) {
-        break;
-      }
-      self.queue.pop_front();
-      if let Some(w) = self.waiters.get_mut(&id) {
-        w.granted = true;
-        self.metrics.inflight_streams += 1;
-        self.metrics.inflight_bytes += w.bytes;
-        if let Some(waker) = w.waker.take() {
-          waker.wake();
-        }
-      }
+  fn metrics(&self) -> ServerMetrics {
+    ServerMetrics {
+      inflight_streams: self.inflight_streams.get(),
+      queued_streams: self.queued_streams.get(),
+      inflight_bytes: self.inflight_bytes.get(),
+      active_conn_tasks: self.active_conn_tasks.get(),
+      rejected_expired: self.rejected_expired.get(),
+      rejected_overloaded: self.rejected_overloaded.get(),
+      canceled_mid_flight: self.canceled_mid_flight.get(),
     }
   }
 }
 
-struct StreamPermit {
-  state: Rc<RefCell<ServerState>>,
+struct PermitGuard<'a> {
+  state: &'a ServerState,
+  _stream: SemaphorePermit<'a>,
+  _bytes: SemaphorePermit<'a>,
   bytes: usize,
 }
 
-impl Drop for StreamPermit {
+impl<'a> PermitGuard<'a> {
+  fn acquire(
+    state: &'a ServerState,
+    stream_permit: SemaphorePermit<'a>,
+    byte_permit: SemaphorePermit<'a>,
+    bytes: usize,
+  ) -> Self {
+    state.inflight_streams.set(state.inflight_streams.get() + 1);
+    state.inflight_bytes.set(state.inflight_bytes.get() + bytes);
+    Self {
+      state,
+      _stream: stream_permit,
+      _bytes: byte_permit,
+      bytes,
+    }
+  }
+}
+
+impl Drop for PermitGuard<'_> {
   fn drop(&mut self) {
-    let mut st = self.state.borrow_mut();
-    st.metrics.inflight_streams = st.metrics.inflight_streams.saturating_sub(1);
-    st.metrics.inflight_bytes = st.metrics.inflight_bytes.saturating_sub(self.bytes);
-    st.wake_next();
+    self
+      .state
+      .inflight_streams
+      .set(self.state.inflight_streams.get().saturating_sub(1));
+    self
+      .state
+      .inflight_bytes
+      .set(self.state.inflight_bytes.get().saturating_sub(self.bytes));
   }
 }
 
-struct QueueWaiterFut {
-  state: Rc<RefCell<ServerState>>,
-  id: u64,
-  bytes: usize,
-  done: bool,
+struct QueueGuard<'a> {
+  queued: &'a Cell<usize>,
 }
 
-impl Future for QueueWaiterFut {
-  type Output = StreamPermit;
-
-  fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-    let this = self.get_mut();
-    let mut st = this.state.borrow_mut();
-    if let Some(w) = st.waiters.get_mut(&this.id) {
-      if w.granted {
-        st.waiters.remove(&this.id);
-        st.metrics.queued_streams = st.metrics.queued_streams.saturating_sub(1);
-        this.done = true;
-        return Poll::Ready(StreamPermit {
-          state: Rc::clone(&this.state),
-          bytes: this.bytes,
-        });
-      }
-      if !w
-        .waker
-        .as_ref()
-        .is_some_and(|cur| cur.will_wake(cx.waker()))
-      {
-        w.waker = Some(cx.waker().clone());
-      }
-    }
-    Poll::Pending
+impl<'a> QueueGuard<'a> {
+  fn enter(queued: &'a Cell<usize>) -> Self {
+    queued.set(queued.get() + 1);
+    Self { queued }
   }
 }
 
-impl Drop for QueueWaiterFut {
+impl Drop for QueueGuard<'_> {
   fn drop(&mut self) {
-    if self.done {
-      return;
-    }
-    let mut st = self.state.borrow_mut();
-    if let Some(w) = st.waiters.remove(&self.id) {
-      st.metrics.queued_streams = st.metrics.queued_streams.saturating_sub(1);
-      if w.granted {
-        st.metrics.inflight_streams = st.metrics.inflight_streams.saturating_sub(1);
-        st.metrics.inflight_bytes = st.metrics.inflight_bytes.saturating_sub(w.bytes);
-      }
-    }
-    st.wake_next();
+    self.queued.set(self.queued.get().saturating_sub(1));
   }
 }
 
-struct AbortOnDrop(Option<JoinHandle<()>>);
-
-impl Drop for AbortOnDrop {
-  fn drop(&mut self) {
-    if let Some(handle) = self.0.take() {
-      handle.abort();
-    }
-  }
-}
-
-type CancelMap = Rc<RefCell<HashMap<u64, CancelHandle>>>;
-type StreamTaskMap = Rc<RefCell<HashMap<u64, JoinHandle<()>>>>;
+type CancelMap = Rc<RefCell<HashMap<u64, AbortSource>>>;
 
 struct CancelRegGuard {
   cancels: CancelMap,
@@ -239,35 +205,23 @@ impl Drop for CancelRegGuard {
   }
 }
 
-struct StreamTaskGuard {
-  tasks: StreamTaskMap,
-  stream_id: u64,
-}
-
-impl Drop for StreamTaskGuard {
-  fn drop(&mut self) {
-    self.tasks.borrow_mut().remove(&self.stream_id);
-  }
-}
-
 struct ConnGuard {
-  state: Rc<RefCell<ServerState>>,
+  state: Rc<ServerState>,
+  conn_abort: AbortSource,
   cancels: CancelMap,
-  tasks: StreamTaskMap,
 }
 
 impl Drop for ConnGuard {
   fn drop(&mut self) {
-    let handles: Vec<CancelHandle> = self.cancels.borrow_mut().drain().map(|(_, h)| h).collect();
-    for handle in handles {
-      handle.cancel();
+    self.conn_abort.abort();
+    let cancels = mem::take(&mut *self.cancels.borrow_mut());
+    for (_, source) in cancels {
+      source.abort();
     }
-    let task_li: Vec<JoinHandle<()>> = self.tasks.borrow_mut().drain().map(|(_, t)| t).collect();
-    for task in task_li {
-      task.abort();
-    }
-    let mut st = self.state.borrow_mut();
-    st.metrics.active_conn_tasks = st.metrics.active_conn_tasks.saturating_sub(1);
+    self
+      .state
+      .active_conn_tasks
+      .set(self.state.active_conn_tasks.get().saturating_sub(1));
   }
 }
 
@@ -285,7 +239,7 @@ pub trait RpcHandler<D: UdpDriver + 'static> {
 /// Per-core `!Send` RPC server bound to a [`PlainEndpoint`].
 pub struct RpcServer<D: UdpDriver> {
   endpoint: Rc<PlainEndpoint<D>>,
-  state: Rc<RefCell<ServerState>>,
+  state: Rc<ServerState>,
 }
 
 impl<D: UdpDriver + 'static> RpcServer<D> {
@@ -298,7 +252,7 @@ impl<D: UdpDriver + 'static> RpcServer<D> {
   pub fn with_limits(endpoint: PlainEndpoint<D>, limits: ServerLimits) -> Self {
     Self {
       endpoint: Rc::new(endpoint),
-      state: Rc::new(RefCell::new(ServerState::new(limits))),
+      state: Rc::new(ServerState::new(limits)),
     }
   }
 
@@ -324,7 +278,7 @@ impl<D: UdpDriver + 'static> RpcServer<D> {
 
   /// Returns live admission, cancellation, and connection task counters.
   pub fn metrics(&self) -> ServerMetrics {
-    self.state.borrow().metrics
+    self.state.metrics()
   }
 
   /// Runs the accept loop until draining or endpoint closure.
@@ -343,7 +297,7 @@ impl<D: UdpDriver + 'static> RpcServer<D> {
 /// Multi-socket per-core `!Send` RPC server backed by a [`PlainEndpointSet`].
 pub struct RpcSetServer<D: UdpDriver> {
   set: PlainEndpointSet<D>,
-  state: Rc<RefCell<ServerState>>,
+  state: Rc<ServerState>,
 }
 
 impl<D: UdpDriver + 'static> RpcSetServer<D> {
@@ -358,7 +312,7 @@ impl<D: UdpDriver + 'static> RpcSetServer<D> {
   pub fn with_limits(set: PlainEndpointSet<D>, limits: ServerLimits) -> Self {
     Self {
       set,
-      state: Rc::new(RefCell::new(ServerState::new(limits))),
+      state: Rc::new(ServerState::new(limits)),
     }
   }
 
@@ -384,7 +338,7 @@ impl<D: UdpDriver + 'static> RpcSetServer<D> {
   /// Returns live admission, cancellation, and connection task counters.
   #[must_use]
   pub fn metrics(&self) -> ServerMetrics {
-    self.state.borrow().metrics
+    self.state.metrics()
   }
 
   /// Runs the accept loop across all sockets until draining or closure.
@@ -401,45 +355,46 @@ impl<D: UdpDriver + 'static> RpcSetServer<D> {
 }
 
 fn spawn_conn_task<D: UdpDriver + 'static, H: RpcHandler<D> + Clone + 'static>(
-  state: &Rc<RefCell<ServerState>>,
+  state: &Rc<ServerState>,
   conn: PlainConn<D>,
   handler: H,
 ) {
   let state = Rc::clone(state);
   spawn_local(async move {
     let cancels = Rc::new(RefCell::new(HashMap::new()));
-    let tasks = Rc::new(RefCell::new(HashMap::new()));
-    state.borrow_mut().metrics.active_conn_tasks += 1;
+    let conn_abort = AbortSource::new();
+    let conn_token = conn_abort.token();
+    state
+      .active_conn_tasks
+      .set(state.active_conn_tasks.get() + 1);
     let _conn_guard = ConnGuard {
       state: Rc::clone(&state),
+      conn_abort,
       cancels: Rc::clone(&cancels),
-      tasks: Rc::clone(&tasks),
     };
     while let Ok(stream) = conn.accept_bidi().await {
-      let stream_id = stream.id();
       let h_inner = handler.clone();
       let st_inner = Rc::clone(&state);
       let cancels_inner = Rc::clone(&cancels);
-      let tasks_inner = Rc::clone(&tasks);
-      let handle = spawn_local(async move {
-        let _task_guard = StreamTaskGuard {
-          tasks: tasks_inner,
-          stream_id,
-        };
-        dispatch_stream(h_inner, st_inner, cancels_inner, stream).await;
+      let token_inner = conn_token.clone();
+      spawn_local(async move {
+        let _ = select(
+          dispatch_stream(h_inner, st_inner, cancels_inner, stream),
+          token_inner.aborted(),
+        )
+        .await;
       });
-      tasks.borrow_mut().insert(stream_id, handle);
     }
   });
 }
 
 async fn dispatch_stream<D: UdpDriver + 'static, H: RpcHandler<D> + 'static>(
   handler: H,
-  state: Rc<RefCell<ServerState>>,
-  cancels: Rc<RefCell<HashMap<u64, CancelHandle>>>,
+  state: Rc<ServerState>,
+  cancels: CancelMap,
   mut stream: PlainStream<D>,
 ) {
-  let max_frame = state.borrow().limits.max_frame_bytes;
+  let max_frame = state.limits.max_frame_bytes;
   let Ok(Some(first)) = read_frame_limited(&mut stream, max_frame).await else {
     return;
   };
@@ -456,9 +411,11 @@ async fn dispatch_stream<D: UdpDriver + 'static, H: RpcHandler<D> + 'static>(
         first.payload[6],
         first.payload[7],
       ]);
-      if let Some(handle) = cancels.borrow().get(&target_id) {
-        handle.cancel();
-        state.borrow_mut().metrics.canceled_mid_flight += 1;
+      if let Some(source) = cancels.borrow().get(&target_id) {
+        source.abort();
+        state
+          .canceled_mid_flight
+          .set(state.canceled_mid_flight.get() + 1);
       }
     }
     return;
@@ -468,7 +425,7 @@ async fn dispatch_stream<D: UdpDriver + 'static, H: RpcHandler<D> + 'static>(
     .timeout_ms
     .map(|ms| arrival + Duration::from_millis(ms));
   if first.timeout_ms == Some(0) || deadline.is_some_and(|d| Instant::now() >= d) {
-    state.borrow_mut().metrics.rejected_expired += 1;
+    state.rejected_expired.set(state.rejected_expired.get() + 1);
     let _ = send_err(
       &mut stream,
       first.service_id,
@@ -480,11 +437,10 @@ async fn dispatch_stream<D: UdpDriver + 'static, H: RpcHandler<D> + 'static>(
     return;
   }
 
-  let (cancel_handle, cancel_token) = CancelHandle::new();
+  let cancel_source = AbortSource::new();
+  let cancel_token = cancel_source.token();
   let stream_id = stream.id();
-  cancels
-    .borrow_mut()
-    .insert(stream_id, cancel_handle.clone());
+  cancels.borrow_mut().insert(stream_id, cancel_source);
   let _cancel_guard = CancelRegGuard {
     cancels: Rc::clone(&cancels),
     stream_id,
@@ -493,7 +449,7 @@ async fn dispatch_stream<D: UdpDriver + 'static, H: RpcHandler<D> + 'static>(
   let permit = match acquire_permit(&state, first.payload.len(), deadline, &cancel_token).await {
     Ok(p) => p,
     Err(RpcErr::Timeout) => {
-      state.borrow_mut().metrics.rejected_expired += 1;
+      state.rejected_expired.set(state.rejected_expired.get() + 1);
       let _ = send_err(
         &mut stream,
         first.service_id,
@@ -516,7 +472,9 @@ async fn dispatch_stream<D: UdpDriver + 'static, H: RpcHandler<D> + 'static>(
       return;
     }
     Err(_) => {
-      state.borrow_mut().metrics.rejected_overloaded += 1;
+      state
+        .rejected_overloaded
+        .set(state.rejected_overloaded.get() + 1);
       let _ = send_err(
         &mut stream,
         first.service_id,
@@ -532,7 +490,7 @@ async fn dispatch_stream<D: UdpDriver + 'static, H: RpcHandler<D> + 'static>(
   // Re-check deadline right after admission so expired queued calls produce zero side effects.
   if deadline.is_some_and(|d| Instant::now() >= d) {
     drop(permit);
-    state.borrow_mut().metrics.rejected_expired += 1;
+    state.rejected_expired.set(state.rejected_expired.get() + 1);
     let _ = send_err(
       &mut stream,
       first.service_id,
@@ -543,7 +501,7 @@ async fn dispatch_stream<D: UdpDriver + 'static, H: RpcHandler<D> + 'static>(
     .await;
     return;
   }
-  if cancel_token.is_canceled() {
+  if cancel_token.is_aborted() {
     drop(permit);
     let _ = send_err(
       &mut stream,
@@ -556,87 +514,72 @@ async fn dispatch_stream<D: UdpDriver + 'static, H: RpcHandler<D> + 'static>(
     return;
   }
 
-  let _timer_guard = deadline.map(|d| {
-    let now = Instant::now();
-    let dur = if d > now {
-      d.duration_since(now)
-    } else {
-      Duration::ZERO
-    };
-    let h = cancel_handle.clone();
-    AbortOnDrop(Some(spawn_local(async move {
-      sleep(dur).await;
-      h.cancel();
-    })))
-  });
-
   let ctx = CallCtx::new(deadline, cancel_token, first.idem_key);
-  let _ = handler.handle(ctx, first, stream).await;
-  drop(permit);
-}
-
-async fn acquire_permit(
-  state: &Rc<RefCell<ServerState>>,
-  bytes: usize,
-  deadline: Option<Instant>,
-  cancel_token: &CancelToken,
-) -> RpcResult<StreamPermit> {
-  let wait_id = {
-    let mut st = state.borrow_mut();
-    if bytes > st.limits.max_inflight_bytes {
-      return Err(RpcErr::Overloaded);
-    }
-    if st.queue.is_empty() && st.can_admit(bytes) {
-      st.metrics.inflight_streams += 1;
-      st.metrics.inflight_bytes += bytes;
-      return Ok(StreamPermit {
-        state: Rc::clone(state),
-        bytes,
-      });
-    }
-    if st.metrics.queued_streams >= st.limits.max_queued_streams {
-      return Err(RpcErr::Overloaded);
-    }
-    let id = st.next_waiter_id;
-    st.next_waiter_id += 1;
-    st.queue.push_back(id);
-    st.waiters.insert(
-      id,
-      Waiter {
-        bytes,
-        waker: None,
-        granted: false,
-      },
-    );
-    st.metrics.queued_streams += 1;
-    id
-  };
-
-  let wait_fut = QueueWaiterFut {
-    state: Rc::clone(state),
-    id: wait_id,
-    bytes,
-    done: false,
-  };
   match deadline {
     Some(d) => {
       let now = Instant::now();
-      let rem = if d > now {
+      let dur = if d > now {
         d.duration_since(now)
       } else {
-        return Err(RpcErr::Timeout);
+        Duration::ZERO
       };
-      match select(select(wait_fut, sleep(rem)), cancel_token.cancelled()).await {
-        Either::Left(Either::Left(permit)) => Ok(permit),
-        Either::Left(Either::Right(())) => Err(RpcErr::Timeout),
-        Either::Right(()) => Err(RpcErr::Canceled),
+      if let Either::Right(()) = select(handler.handle(ctx, first, stream), sleep(dur)).await
+        && let Some(source) = cancels.borrow().get(&stream_id)
+      {
+        source.abort();
       }
     }
-    None => match select(wait_fut, cancel_token.cancelled()).await {
-      Either::Left(permit) => Ok(permit),
+    None => {
+      let _ = handler.handle(ctx, first, stream).await;
+    }
+  }
+  drop(permit);
+}
+
+async fn acquire_permit<'a>(
+  state: &'a ServerState,
+  bytes: usize,
+  deadline: Option<Instant>,
+  cancel_token: &AbortToken,
+) -> RpcResult<PermitGuard<'a>> {
+  if bytes > state.limits.max_inflight_bytes {
+    return Err(RpcErr::Overloaded);
+  }
+  if let Ok((sp, bp)) = try_acquire_pair(&state.stream_sem, 1, &state.byte_sem, bytes) {
+    return Ok(PermitGuard::acquire(state, sp, bp, bytes));
+  }
+  if state.queued_streams.get() >= state.limits.max_queued_streams {
+    return Err(RpcErr::Overloaded);
+  }
+  let rem = match deadline {
+    Some(d) => {
+      let now = Instant::now();
+      if d > now {
+        Some(d.duration_since(now))
+      } else {
+        return Err(RpcErr::Timeout);
+      }
+    }
+    None => None,
+  };
+  let q_guard = QueueGuard::enter(&state.queued_streams);
+  let wait_fut = acquire_pair(&state.stream_sem, 1, &state.byte_sem, bytes);
+  let res = match rem {
+    Some(dur) => match select(select(wait_fut, sleep(dur)), cancel_token.aborted()).await {
+      Either::Left(Either::Left(Ok((sp, bp)))) => Ok((sp, bp)),
+      Either::Left(Either::Left(Err(_))) => Err(RpcErr::Overloaded),
+      Either::Left(Either::Right(())) => Err(RpcErr::Timeout),
       Either::Right(()) => Err(RpcErr::Canceled),
     },
-  }
+    None => match select(wait_fut, cancel_token.aborted()).await {
+      Either::Left(Ok((sp, bp))) => Ok((sp, bp)),
+      Either::Left(Err(_)) => Err(RpcErr::Overloaded),
+      Either::Right(()) => Err(RpcErr::Canceled),
+    },
+  };
+  drop(q_guard);
+  let (sp, bp) = res?;
+  Ok(PermitGuard::acquire(state, sp, bp, bytes))
 }
 
 /// Convenience helper sending an error response frame and closing the stream.

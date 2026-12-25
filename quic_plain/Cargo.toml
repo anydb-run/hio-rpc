@@ -25,7 +25,7 @@ all-features = true
 workspace = true
 
 [dependencies]
-crc32fast = "1.5"
+crc32c_simd = { version = "0.1.0", path = "../../../alg/codec/crc32c_simd" }
 fastrand = "2.5"
 ihash = { version = "0.3.1", path = "../../../alg/hash/ihash" }
 thiserror = "2.0.21"

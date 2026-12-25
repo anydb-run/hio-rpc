@@ -18,7 +18,7 @@ mod waiter;
 pub use batch::{EndpointCaps, EndpointStats, split_gro_segments};
 pub use conn_handle::PlainConn;
 pub use endpoint::{PlainCfg, PlainEndpoint};
-pub use endpoint_set::PlainEndpointSet;
+pub use endpoint_set::{DEFAULT_ACCEPT_QUEUE_CAP, PlainEndpointSet};
 pub use hio_quic_core::{
   dcid::{DCID_LEN, DCID_TAG, Dcid, DcidRoute},
   error::{Error, Result},

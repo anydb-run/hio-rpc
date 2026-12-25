@@ -131,13 +131,36 @@ fn bpf_routes_plaintext_short_header_across_generations() {
   });
   assert_eq!(slot2, Some(CORE_SLOT_CNT + 2));
 
-  // CRC32C rejects a flipped payload byte.
-  let mut body = b"hello\0\0\0\0".to_vec();
-  let tag = p.seal_in_place(1, b"hdr", &mut body[..5]).unwrap();
-  body[5..9].copy_from_slice(&tag);
+  // Castagnoli CRC32C matches independent polynomial 0x82F6_3B78 (distinct from IEEE 0xEDB8_8320)
+  // and rejects a flipped payload byte.
+  let mut body = b"12345\0\0\0\0".to_vec();
+  let (payload_part, tag_out) = body.split_at_mut(5);
+  p.seal_in_place(1, b"hdr", payload_part, tag_out).unwrap();
+  assert_eq!(tag_out, bit_crc32c(b"hdr12345").to_le_bytes());
+  assert_ne!(tag_out, bit_crc32_ieee(b"hdr12345").to_le_bytes());
   assert!(p.open_in_place(1, b"hdr", &mut body).is_ok());
   body[0] ^= 0x01;
   assert!(p.open_in_place(1, b"hdr", &mut body).is_err());
+}
+
+fn bit_crc(poly: u32, data: &[u8]) -> u32 {
+  let mut crc = u32::MAX;
+  for &b in data {
+    crc ^= u32::from(b);
+    for _ in 0..8 {
+      let mask = (crc & 1).wrapping_neg();
+      crc = (crc >> 1) ^ (poly & mask);
+    }
+  }
+  !crc
+}
+
+fn bit_crc32c(data: &[u8]) -> u32 {
+  bit_crc(0x82F6_3B78, data)
+}
+
+fn bit_crc32_ieee(data: &[u8]) -> u32 {
+  bit_crc(0xEDB8_8320, data)
 }
 
 #[test]

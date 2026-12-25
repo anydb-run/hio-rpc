@@ -68,13 +68,8 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 
 [[package]]
-name = "crc32fast"
-version = "1.5.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fd9ae8fcb3ea71b0b26338b4ffb13006bb175de8fd07921089a906ce7e5e6945"
-dependencies = [
- "cfg-if",
-]
+name = "crc32c_simd"
+version = "0.1.0"
 
 [[package]]
 name = "equivalent"
@@ -351,7 +346,7 @@ version = "0.1.1"
 name = "hio_quic_plain"
 version = "0.1.2"
 dependencies = [
- "crc32fast",
+ "crc32c_simd",
  "fastrand",
  "hio_buf",
  "hio_exec",

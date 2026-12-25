@@ -424,9 +424,11 @@ pub fn encode_with(
   out.extend_from_slice(payload);
   out.resize(out.len() + pad, 0);
   let pn_off = start + header_len - cfg.pn_len;
-  let (head, body) = out.split_at_mut(start + header_len);
-  let tag = pkt.seal_in_place(cfg.pn, &head[start..], body)?;
-  out.extend_from_slice(&tag);
+  let tag_start = out.len();
+  out.resize(tag_start + tag_len, 0);
+  let (head_and_body, tag_out) = out.split_at_mut(tag_start);
+  let (head, body) = head_and_body.split_at_mut(start + header_len);
+  pkt.seal_in_place(cfg.pn, &head[start..], body, tag_out)?;
   // Header protection needs a sample four bytes past the packet-number field.
   if out.len() < pn_off + SAMPLE_OFF + SAMPLE_LEN {
     return Err(Error::Short);

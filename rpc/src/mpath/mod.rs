@@ -13,6 +13,7 @@ use std::{
 };
 
 use hio_exec::{Either, select, sleep};
+use hio_sync::AbortToken;
 pub use selector::{
   CallPlan, EcfBlestPathSelector, NetClass, PathMeta, PathSelector, PathSlotView, PathState, Plane,
   PlaneMask, SchedMode,
@@ -22,7 +23,7 @@ use crate::{
   client::{CallOpts, ConnRpcClient},
   codec::{decode_msg, encode_msg},
   conn::RpcConn,
-  ctx::{CallBudget, CancelToken},
+  ctx::CallBudget,
   error::{RpcErr, RpcResult},
 };
 
@@ -439,7 +440,7 @@ impl<C: RpcConn, S: PathSelector> MultiPathRpcClient<C, S> {
     req: &Req,
     opts: CallOpts,
   ) -> RpcResult<Resp> {
-    if opts.cancel.as_ref().is_some_and(CancelToken::is_canceled) {
+    if opts.cancel.as_ref().is_some_and(AbortToken::is_aborted) {
       return Err(RpcErr::Canceled);
     }
     if opts.budget.is_some_and(CallBudget::is_expired) {
@@ -472,7 +473,7 @@ impl<C: RpcConn, S: PathSelector> MultiPathRpcClient<C, S> {
 
     let max_attempts = self.path_count().clamp(1, MAX_PATHS);
     for attempt in 0..max_attempts {
-      if opts.cancel.as_ref().is_some_and(CancelToken::is_canceled) {
+      if opts.cancel.as_ref().is_some_and(AbortToken::is_aborted) {
         return Err(RpcErr::Canceled);
       }
       if opts.budget.is_some_and(CallBudget::is_expired) {

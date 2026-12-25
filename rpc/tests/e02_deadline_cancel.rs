@@ -52,7 +52,7 @@ fn current_net_core() -> NetCore<PlatDriver> {
 }
 use hio_quic_plain::{DcidRoute, PlainCfg, PlainEndpoint, PlainMode, PlainStream};
 use hio_rpc::{
-  CallBudget, CallCtx, CallOpts, CancelHandle, FRAME_VER, IdemBegin, IdemOutcome, IdemState,
+  AbortSource, CallBudget, CallCtx, CallOpts, FRAME_VER, IdemBegin, IdemOutcome, IdemState,
   IdemTable, MsgKind, RetryPolicy, RpcClient, RpcErr, RpcFrame, RpcHandler, RpcResult, RpcServer,
   ServerLimits, decode_msg, encode_msg, read_frame, send_err, write_frame,
 };
@@ -415,7 +415,8 @@ fn first_frame_and_mid_execution_cancel_and_cleanup() {
     assert_eq!(invoked.get(), 0);
 
     // Mid-execution cancel wakes handler via ctx.cancelled().
-    let (cancel_handle, cancel_token) = CancelHandle::new();
+    let cancel_source = AbortSource::new();
+    let cancel_token = cancel_source.token();
     let cli_hold = client.clone();
     let call_task = spawn_local(async move {
       cli_hold
@@ -432,7 +433,7 @@ fn first_frame_and_mid_execution_cancel_and_cleanup() {
         .await
     });
     sleep(Duration::from_millis(40)).await;
-    cancel_handle.cancel();
+    cancel_source.abort();
     assert_eq!(call_task.await.unwrap(), Err(RpcErr::Canceled));
     sleep(Duration::from_millis(60)).await;
     assert_eq!(canceled_inside.get(), 1);

@@ -4,7 +4,7 @@
 //! `hio_quic_dcid::DcidRoute` prefix verbatim at offsets `1..=3` for the Linux
 //! eBPF `SK_REUSEPORT` routing program.
 
-use crc32fast::Hasher;
+use crc32c_simd::Crc32cHasher;
 use hio_quic_core::{
   error::{Error, Result},
   protect::{HeaderProtect, PacketOpen, PacketSeal},
@@ -15,7 +15,7 @@ use hio_quic_core::{
 pub enum PlainMode {
   /// No trailer checksum (relies on NIC/UDP checksum only).
   None,
-  /// Appends a 4-byte little-endian CRC32C-compatible checksum over header + body.
+  /// Appends a 4-byte little-endian Castagnoli CRC32C checksum over header + body.
   #[default]
   Crc32c,
 }
@@ -52,10 +52,27 @@ impl PacketSeal for PlainProtect {
     self.mode.tag_len()
   }
 
-  fn seal_in_place(&self, _pn: u64, header: &[u8], body: &mut [u8]) -> Result<Vec<u8>> {
+  fn seal_in_place(
+    &self,
+    _pn: u64,
+    header: &[u8],
+    body: &mut [u8],
+    tag_out: &mut [u8],
+  ) -> Result<()> {
     match self.mode {
-      PlainMode::None => Ok(Vec::new()),
-      PlainMode::Crc32c => Ok(crc32_tag(header, body).to_vec()),
+      PlainMode::None => {
+        if !tag_out.is_empty() {
+          return Err(Error::Short);
+        }
+        Ok(())
+      }
+      PlainMode::Crc32c => {
+        if tag_out.len() != 4 {
+          return Err(Error::Short);
+        }
+        tag_out.copy_from_slice(&crc32c_tag(header, body));
+        Ok(())
+      }
     }
   }
 }
@@ -70,7 +87,7 @@ impl PacketOpen for PlainProtect {
         }
         let split = body.len() - 4;
         let (payload, tag) = body.split_at(split);
-        let expected = crc32_tag(header, payload);
+        let expected = crc32c_tag(header, payload);
         if tag != expected {
           return Err(Error::Decrypt);
         }
@@ -97,8 +114,8 @@ impl HeaderProtect for PlainProtect {
   }
 }
 
-fn crc32_tag(header: &[u8], body: &[u8]) -> [u8; 4] {
-  let mut h = Hasher::new();
+fn crc32c_tag(header: &[u8], body: &[u8]) -> [u8; 4] {
+  let mut h = Crc32cHasher::new();
   h.update(header);
   h.update(body);
   h.finalize().to_le_bytes()

@@ -7,8 +7,15 @@ pub trait PacketSeal {
   /// Number of integrity/authentication tag bytes appended after the payload.
   fn tag_len(&self) -> usize;
 
-  /// Seals `body` in place using `pn` and `header` as associated data, returning the tag bytes.
-  fn seal_in_place(&self, pn: u64, header: &[u8], body: &mut [u8]) -> Result<Vec<u8>>;
+  /// Seals `body` in place using `pn` and `header` as associated data, writing
+  /// exactly [`Self::tag_len`] bytes into `tag_out`.
+  fn seal_in_place(
+    &self,
+    pn: u64,
+    header: &[u8],
+    body: &mut [u8],
+    tag_out: &mut [u8],
+  ) -> Result<()>;
 }
 
 /// Inbound packet payload opening and verification.

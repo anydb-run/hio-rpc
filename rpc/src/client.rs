@@ -8,12 +8,13 @@ use std::{
 use hio_exec::{Either, select, sleep, timeout};
 use hio_quic_core::recovery::PathTelemetry;
 use hio_quic_plain::{PlainConn, PlainStream};
+use hio_sync::AbortToken;
 use hio_trait::UdpDriver;
 
 use crate::{
   codec::{decode_msg, encode_msg},
   conn::{RpcConn, RpcStream},
-  ctx::{CallBudget, CancelToken},
+  ctx::CallBudget,
   error::{ERR_CANCELED, ERR_DEADLINE_EXCEEDED, ERR_OVERLOADED, RpcErr, RpcResult},
   frame::{MsgKind, RpcFrame, read_rpc_frame, write_rpc_frame},
 };
@@ -27,7 +28,7 @@ pub struct CallOpts {
   /// Monotonic budget covering stream open, transport, and response wait.
   pub budget: Option<CallBudget>,
   /// Optional caller cancellation token.
-  pub cancel: Option<CancelToken>,
+  pub cancel: Option<AbortToken>,
   /// Optional idempotency key for mutating operations.
   pub idem_key: Option<u64>,
   /// Optional HLC physical timestamp slot in milliseconds.
@@ -49,9 +50,9 @@ impl CallOpts {
     self
   }
 
-  /// Attaches a cooperative [`CancelToken`].
+  /// Attaches a cooperative [`AbortToken`].
   #[inline]
-  pub fn with_cancel(mut self, cancel: CancelToken) -> Self {
+  pub fn with_cancel(mut self, cancel: AbortToken) -> Self {
     self.cancel = Some(cancel);
     self
   }
@@ -194,7 +195,7 @@ impl<C: RpcConn> ConnRpcClient<C> {
     payload: Vec<u8>,
     opts: CallOpts,
   ) -> RpcResult<Vec<u8>> {
-    if opts.cancel.as_ref().is_some_and(CancelToken::is_canceled) {
+    if opts.cancel.as_ref().is_some_and(AbortToken::is_aborted) {
       return Err(RpcErr::Canceled);
     }
     if opts.budget.is_some_and(CallBudget::is_expired) {
@@ -234,7 +235,7 @@ impl<C: RpcConn> ConnRpcClient<C> {
     };
 
     let raced = match (rem_dur, opts.cancel) {
-      (Some(rem), Some(token)) => match timeout(rem, select(call_fut, token.cancelled())).await {
+      (Some(rem), Some(token)) => match timeout(rem, select(call_fut, token.aborted())).await {
         Ok(Either::Left(res)) => res,
         Ok(Either::Right(())) => Err(RpcErr::Canceled),
         Err(_) => Err(RpcErr::Timeout),
@@ -243,7 +244,7 @@ impl<C: RpcConn> ConnRpcClient<C> {
         Ok(res) => res,
         Err(_) => Err(RpcErr::Timeout),
       },
-      (None, Some(token)) => match select(call_fut, token.cancelled()).await {
+      (None, Some(token)) => match select(call_fut, token.aborted()).await {
         Either::Left(res) => res,
         Either::Right(()) => Err(RpcErr::Canceled),
       },
@@ -282,7 +283,7 @@ impl<C: RpcConn> ConnRpcClient<C> {
     let attempts = policy.max_attempts.max(1);
     let mut last_err = RpcErr::Timeout;
     for attempt in 0..attempts {
-      if opts.cancel.as_ref().is_some_and(CancelToken::is_canceled) {
+      if opts.cancel.as_ref().is_some_and(AbortToken::is_aborted) {
         return Err(RpcErr::Canceled);
       }
       if opts.budget.is_some_and(CallBudget::is_expired) {
@@ -324,7 +325,7 @@ impl<C: RpcConn> ConnRpcClient<C> {
               None => policy.backoff,
             };
             match opts.cancel {
-              Some(ref token) => match select(sleep(wait_dur), token.cancelled()).await {
+              Some(ref token) => match select(sleep(wait_dur), token.aborted()).await {
                 Either::Left(()) => {}
                 Either::Right(()) => return Err(RpcErr::Canceled),
               },

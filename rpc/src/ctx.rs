@@ -1,13 +1,8 @@
 //! Single-core monotonic call budgets, cooperative cancellation, and request context.
 
-use std::{
-  cell::{Cell, RefCell},
-  future::Future,
-  pin::Pin,
-  rc::Rc,
-  task::{Context, Poll, Waker},
-  time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
+
+use hio_sync::{AbortFut, AbortToken};
 
 use crate::error::{RpcErr, RpcResult};
 
@@ -58,144 +53,9 @@ impl CallBudget {
   #[inline]
   pub fn remaining_ms(self) -> Option<u64> {
     let rem = self.remaining()?;
-    let ms = rem.as_millis();
+    let ms = rem.as_nanos().saturating_add(999_999) / 1_000_000;
     let clamped = ms.min(u64::MAX as u128) as u64;
     Some(clamped.max(1))
-  }
-}
-
-struct CancelInner {
-  canceled: Cell<bool>,
-  waiters: RefCell<Vec<Option<Waker>>>,
-}
-
-impl CancelInner {
-  fn new() -> Self {
-    Self {
-      canceled: Cell::new(false),
-      waiters: RefCell::new(Vec::new()),
-    }
-  }
-
-  fn trigger(&self) {
-    if self.canceled.replace(true) {
-      return;
-    }
-    let pending: Vec<Waker> = self.waiters.borrow_mut().drain(..).flatten().collect();
-    for waker in pending {
-      waker.wake();
-    }
-  }
-
-  fn register(&self, slot: &mut Option<usize>, waker: &Waker) {
-    let mut waiters = self.waiters.borrow_mut();
-    if let Some(idx) = *slot
-      && let Some(entry) = waiters.get_mut(idx)
-    {
-      if entry.as_ref().is_some_and(|cur| cur.will_wake(waker)) {
-        return;
-      }
-      *entry = Some(waker.clone());
-      return;
-    }
-    let idx = waiters.len();
-    waiters.push(Some(waker.clone()));
-    *slot = Some(idx);
-  }
-
-  fn unregister(&self, slot: &mut Option<usize>) {
-    if let Some(idx) = slot.take()
-      && let Some(entry) = self.waiters.borrow_mut().get_mut(idx)
-    {
-      *entry = None;
-    }
-  }
-}
-
-/// Producer side of a single-core cooperative cancellation signal.
-#[derive(Clone)]
-pub struct CancelHandle {
-  inner: Rc<CancelInner>,
-}
-
-impl CancelHandle {
-  /// Creates a new `(handle, token)` pair.
-  pub fn new() -> (Self, CancelToken) {
-    let inner = Rc::new(CancelInner::new());
-    (
-      Self {
-        inner: Rc::clone(&inner),
-      },
-      CancelToken { inner },
-    )
-  }
-
-  /// Triggers cancellation and wakes every parked [`CancelFut`].
-  pub fn cancel(&self) {
-    self.inner.trigger();
-  }
-
-  /// Returns `true` if cancellation has already been triggered.
-  #[inline]
-  pub fn is_canceled(&self) -> bool {
-    self.inner.canceled.get()
-  }
-
-  /// Returns a cloned observer token.
-  #[inline]
-  pub fn token(&self) -> CancelToken {
-    CancelToken {
-      inner: Rc::clone(&self.inner),
-    }
-  }
-}
-
-/// Cloneable single-core observer of a [`CancelHandle`].
-#[derive(Clone)]
-pub struct CancelToken {
-  inner: Rc<CancelInner>,
-}
-
-impl CancelToken {
-  /// Returns `true` if cancellation has already been triggered.
-  #[inline]
-  pub fn is_canceled(&self) -> bool {
-    self.inner.canceled.get()
-  }
-
-  /// Returns a future resolving once cancellation is triggered.
-  #[inline]
-  pub fn cancelled(&self) -> CancelFut {
-    CancelFut {
-      inner: Rc::clone(&self.inner),
-      slot: None,
-    }
-  }
-}
-
-/// Cancel-safe future resolving when the associated [`CancelHandle`] fires.
-pub struct CancelFut {
-  inner: Rc<CancelInner>,
-  slot: Option<usize>,
-}
-
-impl Future for CancelFut {
-  type Output = ();
-
-  fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-    let this = self.get_mut();
-    if this.inner.canceled.get() {
-      this.inner.unregister(&mut this.slot);
-      return Poll::Ready(());
-    }
-    this.inner.register(&mut this.slot, cx.waker());
-    Poll::Pending
-  }
-}
-
-impl Drop for CancelFut {
-  fn drop(&mut self) {
-    self.inner.unregister(&mut self.slot);
   }
 }
 
@@ -203,13 +63,13 @@ impl Drop for CancelFut {
 #[derive(Clone)]
 pub struct CallCtx {
   deadline: Option<Instant>,
-  cancel: CancelToken,
+  cancel: AbortToken,
   idem_key: Option<u64>,
 }
 
 impl CallCtx {
   /// Constructs a server-side call context.
-  pub fn new(deadline: Option<Instant>, cancel: CancelToken, idem_key: Option<u64>) -> Self {
+  pub fn new(deadline: Option<Instant>, cancel: AbortToken, idem_key: Option<u64>) -> Self {
     Self {
       deadline,
       cancel,
@@ -240,13 +100,13 @@ impl CallCtx {
   /// Returns `true` when cancellation was requested or the timer fired.
   #[inline]
   pub fn is_canceled(&self) -> bool {
-    self.cancel.is_canceled()
+    self.cancel.is_aborted()
   }
 
   /// Returns a future resolving when cancellation is signaled.
   #[inline]
-  pub fn cancelled(&self) -> CancelFut {
-    self.cancel.cancelled()
+  pub fn cancelled(&self) -> AbortFut<'_> {
+    self.cancel.aborted()
   }
 
   /// Returns the optional caller-supplied idempotency key.

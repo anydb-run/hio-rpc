@@ -19,12 +19,13 @@ mod server;
 pub use client::{CallOpts, ConnRpcClient, RetryPolicy, RpcClient};
 pub use codec::{decode_msg, encode_msg};
 pub use conn::{RpcConn, RpcStream};
-pub use ctx::{CallBudget, CallCtx, CancelFut, CancelHandle, CancelToken};
+pub use ctx::{CallBudget, CallCtx};
 pub use error::{ERR_CANCELED, ERR_DEADLINE_EXCEEDED, ERR_OVERLOADED, RpcErr, RpcResult};
 pub use frame::{
   FRAME_VER, MsgKind, RpcFrame, read_frame, read_frame_limited, read_rpc_frame,
   read_rpc_frame_limited, write_frame, write_rpc_frame,
 };
+pub use hio_sync::{AbortFut, AbortSource, AbortToken};
 pub use idem::{
   DEFAULT_IDEM_CAP, DEFAULT_IDEM_TTL, IDEM_DONE_ERR, IDEM_DONE_OK, IDEM_IN_FLIGHT, IDEM_UNKNOWN,
   IdemBegin, IdemGuard, IdemOutcome, IdemQueryStatus, IdemState, IdemTable, IdemWait,

@@ -48,12 +48,23 @@ impl PacketSeal for RustlsPkt<'_> {
     self.0.tag_len()
   }
 
-  fn seal_in_place(&self, pn: u64, header: &[u8], body: &mut [u8]) -> CoreResult<Vec<u8>> {
+  fn seal_in_place(
+    &self,
+    pn: u64,
+    header: &[u8],
+    body: &mut [u8],
+    tag_out: &mut [u8],
+  ) -> CoreResult<()> {
     let tag = self
       .0
       .encrypt_in_place(pn, header, body)
       .map_err(|_| CoreError::Decrypt)?;
-    Ok(tag.as_ref().to_vec())
+    let bytes = tag.as_ref();
+    if tag_out.len() != bytes.len() {
+      return Err(CoreError::Short);
+    }
+    tag_out.copy_from_slice(bytes);
+    Ok(())
   }
 }
 
