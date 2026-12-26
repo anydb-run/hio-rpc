@@ -20,8 +20,10 @@ use crate::error::{Error, Result};
 /// window rather than lifetime stream count.
 #[derive(Default, Debug, Clone, PartialEq, Eq)]
 pub struct RetiredSet {
-  /// Contiguous prefix `[0, front)` of retired indices.
+  /// Contiguous prefix `[0, front)` of retired indices (or `[0, u64::MAX]` when `full` is set).
   front: u64,
+  /// Set once every `u64` up to and including `u64::MAX` has been retired.
+  full: bool,
   /// Disjoint, non-adjacent closed intervals `[lo, hi]` with `lo > front`.
   ranges: BTreeMap<u64, u64>,
   /// Total number of distinct retired indices.
@@ -31,12 +33,24 @@ pub struct RetiredSet {
 impl RetiredSet {
   /// Inserts `index`, returning `true` if it was not already retired.
   pub fn insert(&mut self, index: u64) -> bool {
-    if index < self.front {
+    if self.full || index < self.front {
       return false;
     }
     if index == self.front {
-      let next_hi = self.ranges.remove(&index.saturating_add(1));
-      self.front = next_hi.unwrap_or(index).saturating_add(1);
+      let next_hi = index
+        .checked_add(1)
+        .and_then(|next| self.ranges.remove(&next));
+      let tail = match next_hi {
+        Some(hi) => hi,
+        None => index,
+      };
+      match tail.checked_add(1) {
+        Some(new_front) => self.front = new_front,
+        None => {
+          self.front = u64::MAX;
+          self.full = true;
+        }
+      }
       self.count = self.count.saturating_add(1);
       return true;
     }
@@ -51,7 +65,7 @@ impl RetiredSet {
       return false;
     }
     self.count = self.count.saturating_add(1);
-    let merge_prev = prev.filter(|&(_, prev_hi)| prev_hi.saturating_add(1) == index);
+    let merge_prev = prev.filter(|&(_, prev_hi)| prev_hi.checked_add(1) == Some(index));
     let next_hi = index
       .checked_add(1)
       .and_then(|next| self.ranges.remove(&next));
@@ -76,7 +90,7 @@ impl RetiredSet {
   #[inline]
   #[must_use]
   pub fn contains(&self, index: u64) -> bool {
-    if index < self.front {
+    if self.full || index < self.front {
       return true;
     }
     self

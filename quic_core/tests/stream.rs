@@ -387,4 +387,27 @@ fn r5l2_22_retired_set_coalesces_ranges_and_bounds_memory() {
   assert_eq!(set.front(), 200_001);
   assert_eq!(set.range_cnt(), 0);
   assert_eq!(set.count(), 200_001);
+
+  // Boundary: retiring u64::MAX and u64::MAX - 1 in either order remains idempotent.
+  let mut max_first = RetiredSet::default();
+  assert!(max_first.insert(u64::MAX));
+  assert!(max_first.contains(u64::MAX));
+  assert!(!max_first.insert(u64::MAX));
+  assert_eq!(max_first.count(), 1);
+  assert!(max_first.insert(u64::MAX - 1));
+  assert!(max_first.contains(u64::MAX - 1));
+  assert!(max_first.contains(u64::MAX));
+  assert!(!max_first.insert(u64::MAX));
+  assert!(!max_first.insert(u64::MAX - 1));
+  assert_eq!(max_first.count(), 2);
+  assert_eq!(max_first.range_cnt(), 1);
+
+  let mut max_second = RetiredSet::default();
+  assert!(max_second.insert(u64::MAX - 1));
+  assert!(max_second.insert(u64::MAX));
+  assert!(max_second.contains(u64::MAX - 1));
+  assert!(max_second.contains(u64::MAX));
+  assert!(!max_second.insert(u64::MAX));
+  assert_eq!(max_second.count(), 2);
+  assert_eq!(max_second.range_cnt(), 1);
 }

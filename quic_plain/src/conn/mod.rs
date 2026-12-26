@@ -505,9 +505,14 @@ impl ConnState {
   /// Marks `id` reclaimed once its handle is dropped and both halves are done.
   pub(crate) fn try_reclaim_stream(&mut self, id: u64) {
     let ready = self.stream_map.get(&id).is_some_and(|st| {
-      st.handle_dropped
-        && st.send.all_acked()
-        && (st.recv.asm.complete() || st.recv.stop_sent || st.recv.reset.is_some())
+      let recv_done = if st.recv.stop_sent {
+        st.recv.asm.final_size.is_some()
+      } else if st.recv.reset.is_some() {
+        true
+      } else {
+        st.recv.asm.complete()
+      };
+      st.handle_dropped && st.send.all_acked() && recv_done
     });
     if !ready {
       return;

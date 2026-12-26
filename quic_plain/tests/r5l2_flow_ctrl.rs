@@ -5,6 +5,7 @@ use std::{
   fmt::Debug,
   future::Future,
   net::{IpAddr, Ipv4Addr, SocketAddr},
+  process::abort,
   rc::Rc,
   time::Duration,
 };
@@ -47,14 +48,21 @@ impl Drop for NetGuard {
 fn must_ok<T, E: Debug>(res: Result<T, E>, ctx: &str) -> T {
   match res {
     Ok(val) => val,
-    Err(err) => panic!("{ctx}: {err:?}"),
+    Err(err) => {
+      let msg = format!("{ctx}: {err:?}");
+      assert!(msg.is_empty(), "{msg}");
+      abort()
+    }
   }
 }
 
 fn must_some<T>(opt: Option<T>, ctx: &str) -> T {
   match opt {
     Some(val) => val,
-    None => panic!("missing value: {ctx}"),
+    None => {
+      assert!(ctx.is_empty(), "missing value: {ctx}");
+      abort()
+    }
   }
 }
 
@@ -163,6 +171,7 @@ struct UdpProxy {
   back: Rc<UdpSock<PlatDriver>>,
   server_dcid: Rc<RefCell<Option<[u8; DCID_LEN]>>>,
   srv_frames: Rc<RefCell<Vec<Frame>>>,
+  cli_fin_cnt: Rc<Cell<u32>>,
   drop_cli_to_srv: Rc<Cell<bool>>,
   drop_stop_sending: Rc<Cell<bool>>,
   stop: Rc<Cell<bool>>,
@@ -185,6 +194,7 @@ impl UdpProxy {
     let client_addr = Rc::new(Cell::new(None::<SocketAddr>));
     let server_dcid = Rc::new(RefCell::new(None::<[u8; DCID_LEN]>));
     let srv_frames = Rc::new(RefCell::new(Vec::<Frame>::new()));
+    let cli_fin_cnt = Rc::new(Cell::new(0_u32));
     let drop_cli_to_srv = Rc::new(Cell::new(false));
     let drop_stop_sending = Rc::new(Cell::new(false));
 
@@ -192,10 +202,12 @@ impl UdpProxy {
     let b1 = Rc::clone(&back);
     let ca1 = Rc::clone(&client_addr);
     let sd1 = Rc::clone(&server_dcid);
+    let cf1 = Rc::clone(&cli_fin_cnt);
     let d1 = Rc::clone(&drop_cli_to_srv);
     let s1 = Rc::clone(&stop);
     let t1 = spawn_local(async move {
       let mut buf = vec![0_u8; 4096];
+      let mut largest_cli = None;
       while !s1.get() {
         let Ok((res, ret)) = timeout(Duration::from_millis(20), f1.recv_from(buf)).await else {
           buf = vec![0_u8; 4096];
@@ -208,6 +220,14 @@ impl UdpProxy {
           let mut dcid = [0_u8; DCID_LEN];
           dcid.copy_from_slice(&buf[1..1 + DCID_LEN]);
           *sd1.borrow_mut() = Some(dcid);
+        }
+        let parsed = decode_short_frames(&buf[..n], &mut largest_cli);
+        let fins = parsed
+          .iter()
+          .filter(|fr| matches!(fr, Frame::Stream { fin: true, .. }))
+          .count() as u32;
+        if fins > 0 {
+          cf1.set(cf1.get() + fins);
         }
         if !d1.get() {
           let _ = b1.send_to(buf[..n].to_vec(), srv_addr).await;
@@ -252,6 +272,7 @@ impl UdpProxy {
       back,
       server_dcid,
       srv_frames,
+      cli_fin_cnt,
       drop_cli_to_srv,
       drop_stop_sending,
       stop,
@@ -322,7 +343,13 @@ fn r5l2_21_drop_reset_and_stop_release_conn_credit_without_deadlock() {
     let mut s4 = must_ok(srv_conn.accept_bidi().await, "accept 4");
     let mut s8 = must_ok(srv_conn.accept_bidi().await, "accept 8");
     let s12 = must_ok(srv_conn.accept_bidi().await, "accept 12");
-    sleep(Duration::from_millis(30)).await;
+    for _ in 0..100 {
+      if proxy.cli_fin_cnt.get() >= 2 {
+        break;
+      }
+      sleep(Duration::from_millis(10)).await;
+    }
+    sleep(Duration::from_millis(20)).await;
 
     // 1) Early handle drop on unread stream 0.
     drop(s0);
@@ -341,8 +368,36 @@ fn r5l2_21_drop_reset_and_stop_release_conn_credit_without_deadlock() {
     drop(s12);
     sleep(Duration::from_millis(15)).await;
     must_ok(c12.send_and_finish(&half).await, "send 12 part2");
-    sleep(Duration::from_millis(30)).await;
+
+    // Stream 12's trailing 128 KiB must traverse `skip_buf`, pushing total
+    // released credit to 1 MiB and advancing MaxData strictly to 2 MiB.
+    let mut got_two_mib = false;
+    for _ in 0..100 {
+      sleep(Duration::from_millis(15)).await;
+      if proxy
+        .srv_frames
+        .borrow()
+        .contains(&Frame::MaxData(2 * MAX_DATA))
+      {
+        got_two_mib = true;
+        break;
+      }
+    }
     proxy.drop_stop_sending.set(false);
+    let max_data_li: Vec<u64> = proxy
+      .srv_frames
+      .borrow()
+      .iter()
+      .filter_map(|fr| match fr {
+        Frame::MaxData(v) => Some(*v),
+        _ => None,
+      })
+      .collect();
+    assert!(
+      got_two_mib,
+      "expected MaxData == {} after stream 12 skip_buf credit release, got {max_data_li:?}",
+      2 * MAX_DATA
+    );
 
     // A 5th stream (16) would deadlock forever without released MAX_DATA credit.
     let mut c16 = must_ok(cli_conn.open_bidi(), "open 16");

@@ -64,6 +64,10 @@ struct StreamFrameIn<'a> {
   endpoint_draining: bool,
 }
 
+/// Caps queued drain-triggered `STOP_SENDING` frames so a single draining peer
+/// burst cannot grow `ctrl_li` without bound or starve existing in-flight streams.
+const MAX_DRAIN_STOP_QUEUE: usize = 64;
+
 impl ConnState {
   /// Updates `largest_recv[space]` for packet-number decoding and returns
   /// `(out_of_order, is_new_largest)` without mutating `recv_pn` or `ack_base`.
@@ -305,7 +309,7 @@ impl ConnState {
     true
   }
 
-  /// Enqueues a lost frame back into `retry_li`, skipping already-retired data.
+  /// Enqueues a lost frame back into its control or data retry queue, skipping stale entries.
   pub(crate) fn requeue_lost(&mut self, space: usize, frame: Frame) {
     match frame {
       Frame::StreamRef {
@@ -332,16 +336,50 @@ impl ConnState {
           });
         }
       }
+      Frame::MaxData(max) => {
+        if max < self.conn_recv_max {
+          return;
+        }
+        if space == SPACE_DATA {
+          self.ctrl_li.push_back(Frame::MaxData(max));
+        } else {
+          self.retry_li[space].push_back(Frame::MaxData(max));
+        }
+      }
+      Frame::MaxStreamData { id, max } => {
+        let keep = self.stream_map.get(&id).is_some_and(|st| {
+          !st.recv.stop_sent && st.recv.reset.is_none() && max >= st.recv.max_data
+        });
+        if !keep {
+          return;
+        }
+        if space == SPACE_DATA {
+          self.ctrl_li.push_back(Frame::MaxStreamData { id, max });
+        } else {
+          self.retry_li[space].push_back(Frame::MaxStreamData { id, max });
+        }
+      }
+      Frame::MaxStreams { dir, max } => {
+        if dir == Dir::Bidi && max < self.local_max_streams_bidi {
+          return;
+        }
+        if space == SPACE_DATA {
+          self.ctrl_li.push_back(Frame::MaxStreams { dir, max });
+        } else {
+          self.retry_li[space].push_back(Frame::MaxStreams { dir, max });
+        }
+      }
       Frame::ResetStream { .. }
       | Frame::StopSending { .. }
-      | Frame::MaxData(_)
-      | Frame::MaxStreamData { .. }
-      | Frame::MaxStreams { .. }
       | Frame::DataBlocked(_)
       | Frame::StreamDataBlocked { .. }
       | Frame::StreamsBlocked { .. }
       | Frame::HandshakeDone => {
-        self.retry_li[space].push_back(frame);
+        if space == SPACE_DATA {
+          self.ctrl_li.push_back(frame);
+        } else {
+          self.retry_li[space].push_back(frame);
+        }
       }
       _ => {}
     }
@@ -375,13 +413,21 @@ impl ConnState {
         self.close_with_error(&Error::StreamState, now, true);
         return false;
       }
-      if self.is_server && endpoint_draining {
-        self.ctrl_li.push_back(Frame::StopSending { id, code: 0 });
-        return true;
-      }
       if id / 4 >= self.local_max_streams_bidi {
         self.close_with_error(&Error::StreamLimit, now, true);
         return false;
+      }
+      if self.is_server && endpoint_draining {
+        let seq = id / 4;
+        let first_reject = if (id & 0x1) == 0 {
+          self.reclaimed_client.insert(seq)
+        } else {
+          self.reclaimed_server.insert(seq)
+        };
+        if first_reject && self.ctrl_li.len() < MAX_DRAIN_STOP_QUEUE {
+          self.ctrl_li.push_back(Frame::StopSending { id, code: 0 });
+        }
+        return true;
       }
       self.stream_map.insert(
         id,
@@ -492,11 +538,17 @@ impl ConnState {
       return true;
     }
     let delta = final_size.saturating_sub(st.recv.recv_hi);
-    if self.conn_recv_hi.saturating_add(delta) > self.conn_recv_max {
-      self.close_with_error(&Error::FlowControl, now, true);
-      return false;
+    if delta > 0 {
+      let Some(new_conn_hi) = self.conn_recv_hi.checked_add(delta) else {
+        self.close_with_error(&Error::FlowControl, now, true);
+        return false;
+      };
+      if new_conn_hi > self.conn_recv_max {
+        self.close_with_error(&Error::FlowControl, now, true);
+        return false;
+      }
+      self.conn_recv_hi = new_conn_hi;
     }
-    self.conn_recv_hi = self.conn_recv_hi.saturating_add(delta);
     let read_off = st.recv.asm.read_off;
     let released = if st.recv.stop_sent {
       delta
