@@ -134,6 +134,9 @@ impl ConnState {
     if self.is_server && !self.recovery.handshake_confirmed {
       self.recovery.confirm_handshake();
     }
+    if endpoint_draining {
+      self.local_draining = true;
+    }
     if !self.is_server && first & KEY_PHASE_BIT != 0 {
       self.peer_draining = true;
     }
@@ -283,24 +286,32 @@ impl ConnState {
     }
     let outcome = self.recovery.on_ack(now, space, range_li, delay);
     for frame in outcome.acked {
-      if let Frame::StreamRef {
-        id,
-        offset,
-        len,
-        fin,
-      } = frame
-      {
-        let end = offset.saturating_add(len);
-        if let Some(st) = self.stream_map.get_mut(&id) {
-          st.send.on_ack(offset, end);
-          if fin {
-            st.send.fin_acked = true;
+      match frame {
+        Frame::StreamRef {
+          id,
+          offset,
+          len,
+          fin,
+        } => {
+          let end = offset.saturating_add(len);
+          if let Some(st) = self.stream_map.get_mut(&id) {
+            st.send.on_ack(offset, end);
+            if fin {
+              st.send.fin_acked = true;
+            }
+            if st.send.buf.len() < MAX_SEND_BUF {
+              st.send_waker.wake();
+            }
           }
-          if st.send.buf.len() < MAX_SEND_BUF {
-            st.send_waker.wake();
-          }
+          self.try_reclaim_stream(id);
         }
-        self.try_reclaim_stream(id);
+        Frame::ResetStream { id, .. } => {
+          if let Some(st) = self.stream_map.get_mut(&id) {
+            st.reset_acked = true;
+          }
+          self.try_reclaim_stream(id);
+        }
+        _ => {}
       }
     }
     for frame in outcome.lost {
@@ -309,74 +320,63 @@ impl ConnState {
     true
   }
 
-  /// Enqueues a lost frame back into its control or data retry queue, skipping stale entries.
-  pub(crate) fn requeue_lost(&mut self, space: usize, frame: Frame) {
+  /// Returns `true` if a previously transmitted frame is still valid to retransmit.
+  pub(crate) fn is_frame_fresh(&self, frame: &Frame) -> bool {
     match frame {
       Frame::StreamRef {
         id,
         offset,
         len,
         fin,
-      } => {
-        let keep = self.stream_map.get(&id).is_some_and(|st| {
-          if st.send.reset.is_some() {
-            return false;
-          }
-          let end = offset.saturating_add(len);
-          let has_unacked_bytes = end > st.send.acked_off;
-          let has_unacked_fin = fin && !st.send.fin_acked;
-          has_unacked_bytes || has_unacked_fin
-        });
-        if keep {
-          self.retry_li[space].push_back(Frame::StreamRef {
-            id,
-            offset,
-            len,
-            fin,
-          });
+      } => self.stream_map.get(id).is_some_and(|st| {
+        if st.send.reset.is_some() {
+          return false;
         }
+        let end = offset.saturating_add(*len);
+        end > st.send.acked_off || (*fin && !st.send.fin_acked)
+      }),
+      Frame::ResetStream { id, .. } => self
+        .stream_map
+        .get(id)
+        .is_some_and(|st| st.send.reset.is_some() && !st.reset_acked),
+      Frame::StopSending { id, .. } => self.stream_map.get(id).is_some_and(|st| {
+        st.recv.stop_sent && st.recv.asm.final_size.is_none() && st.recv.reset.is_none()
+      }),
+      Frame::DataBlocked(limit) => self.conn_blocked_at == Some(*limit),
+      Frame::StreamDataBlocked { id, limit } => self
+        .stream_map
+        .get(id)
+        .is_some_and(|st| st.send.reset.is_none() && st.send.blocked_at == Some(*limit)),
+      Frame::StreamsBlocked { dir, limit } => {
+        *dir == Dir::Bidi && self.streams_blocked_at == Some(*limit)
       }
-      Frame::MaxData(max) => {
-        if max < self.conn_recv_max {
-          return;
-        }
-        if space == SPACE_DATA {
-          self.ctrl_li.push_back(Frame::MaxData(max));
-        } else {
-          self.retry_li[space].push_back(Frame::MaxData(max));
-        }
-      }
-      Frame::MaxStreamData { id, max } => {
-        let keep = self.stream_map.get(&id).is_some_and(|st| {
-          !st.recv.stop_sent && st.recv.reset.is_none() && max >= st.recv.max_data
-        });
-        if !keep {
-          return;
-        }
-        if space == SPACE_DATA {
-          self.ctrl_li.push_back(Frame::MaxStreamData { id, max });
-        } else {
-          self.retry_li[space].push_back(Frame::MaxStreamData { id, max });
-        }
-      }
-      Frame::MaxStreams { dir, max } => {
-        if dir == Dir::Bidi && max < self.local_max_streams_bidi {
-          return;
-        }
-        if space == SPACE_DATA {
-          self.ctrl_li.push_back(Frame::MaxStreams { dir, max });
-        } else {
-          self.retry_li[space].push_back(Frame::MaxStreams { dir, max });
-        }
-      }
+      Frame::MaxData(max) => *max >= self.conn_recv_max,
+      Frame::MaxStreamData { id, max } => self.stream_map.get(id).is_some_and(|st| {
+        !st.recv.stop_sent && st.recv.reset.is_none() && *max >= st.recv.max_data
+      }),
+      Frame::MaxStreams { dir, max } => *dir == Dir::Bidi && *max >= self.local_max_streams_bidi,
+      _ => true,
+    }
+  }
+
+  /// Enqueues a lost frame back into its control or data retry queue, skipping stale entries.
+  pub(crate) fn requeue_lost(&mut self, space: usize, frame: Frame) {
+    if !self.is_frame_fresh(&frame) {
+      return;
+    }
+    match frame {
+      Frame::StreamRef { .. } => self.retry_li[space].push_back(frame),
       Frame::ResetStream { .. }
       | Frame::StopSending { .. }
       | Frame::DataBlocked(_)
       | Frame::StreamDataBlocked { .. }
       | Frame::StreamsBlocked { .. }
+      | Frame::MaxData(_)
+      | Frame::MaxStreamData { .. }
+      | Frame::MaxStreams { .. }
       | Frame::HandshakeDone => {
         if space == SPACE_DATA {
-          self.ctrl_li.push_back(frame);
+          self.push_ctrl_dedup(frame);
         } else {
           self.retry_li[space].push_back(frame);
         }
@@ -419,13 +419,9 @@ impl ConnState {
       }
       if self.is_server && endpoint_draining {
         let seq = id / 4;
-        let first_reject = if (id & 0x1) == 0 {
-          self.reclaimed_client.insert(seq)
-        } else {
-          self.reclaimed_server.insert(seq)
-        };
-        if first_reject && self.ctrl_li.len() < MAX_DRAIN_STOP_QUEUE {
-          self.ctrl_li.push_back(Frame::StopSending { id, code: 0 });
+        if !self.drain_rejected.contains(seq) && self.ctrl_li.len() < MAX_DRAIN_STOP_QUEUE {
+          self.drain_rejected.insert(seq);
+          self.push_ctrl_dedup(Frame::StopSending { id, code: 0 });
         }
         return true;
       }
@@ -581,7 +577,7 @@ impl ConnState {
       st.send_waker.wake();
     }
     if let Some(final_size) = emit_reset {
-      self.ctrl_li.push_back(Frame::ResetStream {
+      self.push_ctrl_dedup(Frame::ResetStream {
         id,
         code,
         final_size,

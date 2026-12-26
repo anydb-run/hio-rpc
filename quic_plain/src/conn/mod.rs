@@ -258,6 +258,7 @@ pub(crate) struct StreamEntry {
   pub(crate) send_waker: SingleWaiter,
   pub(crate) handle_dropped: bool,
   pub(crate) recv_reported: bool,
+  pub(crate) reset_acked: bool,
 }
 
 impl StreamEntry {
@@ -269,6 +270,7 @@ impl StreamEntry {
       send_waker: SingleWaiter::default(),
       handle_dropped: false,
       recv_reported: false,
+      reset_acked: false,
     }
   }
 
@@ -288,6 +290,7 @@ pub(crate) struct ConnState {
   pub(crate) is_server: bool,
   pub(crate) phase: ConnPhase,
   pub(crate) peer_draining: bool,
+  pub(crate) local_draining: bool,
   pub(crate) close_kind: Option<CloseKind>,
   pub(crate) close_frame: Option<Frame>,
   pub(crate) close_sent: bool,
@@ -324,6 +327,7 @@ pub(crate) struct ConnState {
   pub(crate) stream_map: HashMap<u64, StreamEntry>,
   pub(crate) reclaimed_client: RetiredSet,
   pub(crate) reclaimed_server: RetiredSet,
+  pub(crate) drain_rejected: RetiredSet,
   pub(crate) send_ready: VecDeque<u64>,
   pub(crate) conn_blocked_streams: VecDeque<u64>,
   pub(crate) accept_q: VecDeque<u64>,
@@ -359,6 +363,7 @@ impl ConnState {
         ConnPhase::Handshaking
       },
       peer_draining: false,
+      local_draining: false,
       close_kind: None,
       close_frame: None,
       close_sent: false,
@@ -396,6 +401,7 @@ impl ConnState {
       stream_map: HashMap::new(),
       reclaimed_client: RetiredSet::default(),
       reclaimed_server: RetiredSet::default(),
+      drain_rejected: RetiredSet::default(),
       send_ready: VecDeque::new(),
       conn_blocked_streams: VecDeque::new(),
       accept_q: VecDeque::new(),
@@ -505,6 +511,7 @@ impl ConnState {
   /// Marks `id` reclaimed once its handle is dropped and both halves are done.
   pub(crate) fn try_reclaim_stream(&mut self, id: u64) {
     let ready = self.stream_map.get(&id).is_some_and(|st| {
+      let send_done = st.send.all_acked() && (st.send.reset.is_none() || st.reset_acked);
       let recv_done = if st.recv.stop_sent {
         st.recv.asm.final_size.is_some()
       } else if st.recv.reset.is_some() {
@@ -512,7 +519,7 @@ impl ConnState {
       } else {
         st.recv.asm.complete()
       };
-      st.handle_dropped && st.send.all_acked() && recv_done
+      st.handle_dropped && send_done && recv_done
     });
     if !ready {
       return;
@@ -536,7 +543,7 @@ impl ConnState {
 
   /// Grants additional peer-initiated bidirectional stream credits as reclaimed streams advance.
   pub(crate) fn maybe_grant_streams_bidi(&mut self) {
-    if self.is_closing_or_closed() {
+    if self.is_closing_or_closed() || self.local_draining {
       return;
     }
     let reclaimed = if self.is_server {
@@ -549,7 +556,7 @@ impl ConnState {
     let threshold = (window / 2).max(1);
     if target.saturating_sub(self.local_max_streams_bidi) >= threshold {
       self.local_max_streams_bidi = target;
-      self.ctrl_li.push_back(Frame::MaxStreams {
+      self.push_ctrl_dedup(Frame::MaxStreams {
         dir: Dir::Bidi,
         max: target,
       });
@@ -598,14 +605,14 @@ impl ConnState {
       }
     }
     if let Some(final_size) = need_reset {
-      self.ctrl_li.push_back(Frame::ResetStream {
+      self.push_ctrl_dedup(Frame::ResetStream {
         id,
         code: 0,
         final_size,
       });
     }
     if need_stop {
-      self.ctrl_li.push_back(Frame::StopSending { id, code: 0 });
+      self.push_ctrl_dedup(Frame::StopSending { id, code: 0 });
     }
     self.credit_conn_read(released);
     self.try_reclaim_stream(id);
@@ -621,7 +628,7 @@ impl ConnState {
     let conn_target = self.conn_recv_read.saturating_add(self.cfg.max_data);
     if conn_target.saturating_sub(self.conn_recv_max) >= self.cfg.max_data / 2 {
       self.conn_recv_max = conn_target;
-      self.ctrl_li.push_back(Frame::MaxData(conn_target));
+      self.push_ctrl_dedup(Frame::MaxData(conn_target));
     }
   }
 
@@ -661,7 +668,7 @@ impl ConnState {
       }
     });
     if let Some(max) = stream_update {
-      self.ctrl_li.push_back(Frame::MaxStreamData { id, max });
+      self.push_ctrl_dedup(Frame::MaxStreamData { id, max });
     }
   }
 }

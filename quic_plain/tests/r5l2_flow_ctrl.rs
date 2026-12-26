@@ -2,6 +2,7 @@
 
 use std::{
   cell::{Cell, RefCell},
+  collections::BTreeMap,
   fmt::Debug,
   future::Future,
   net::{IpAddr, Ipv4Addr, SocketAddr},
@@ -172,6 +173,7 @@ struct UdpProxy {
   server_dcid: Rc<RefCell<Option<[u8; DCID_LEN]>>>,
   srv_frames: Rc<RefCell<Vec<Frame>>>,
   cli_fin_cnt: Rc<Cell<u32>>,
+  cli_stream_end: Rc<RefCell<BTreeMap<u64, u64>>>,
   drop_cli_to_srv: Rc<Cell<bool>>,
   drop_stop_sending: Rc<Cell<bool>>,
   stop: Rc<Cell<bool>>,
@@ -195,6 +197,7 @@ impl UdpProxy {
     let server_dcid = Rc::new(RefCell::new(None::<[u8; DCID_LEN]>));
     let srv_frames = Rc::new(RefCell::new(Vec::<Frame>::new()));
     let cli_fin_cnt = Rc::new(Cell::new(0_u32));
+    let cli_stream_end = Rc::new(RefCell::new(BTreeMap::<u64, u64>::new()));
     let drop_cli_to_srv = Rc::new(Cell::new(false));
     let drop_stop_sending = Rc::new(Cell::new(false));
 
@@ -203,6 +206,7 @@ impl UdpProxy {
     let ca1 = Rc::clone(&client_addr);
     let sd1 = Rc::clone(&server_dcid);
     let cf1 = Rc::clone(&cli_fin_cnt);
+    let ce1 = Rc::clone(&cli_stream_end);
     let d1 = Rc::clone(&drop_cli_to_srv);
     let s1 = Rc::clone(&stop);
     let t1 = spawn_local(async move {
@@ -222,15 +226,31 @@ impl UdpProxy {
           *sd1.borrow_mut() = Some(dcid);
         }
         let parsed = decode_short_frames(&buf[..n], &mut largest_cli);
-        let fins = parsed
-          .iter()
-          .filter(|fr| matches!(fr, Frame::Stream { fin: true, .. }))
-          .count() as u32;
-        if fins > 0 {
-          cf1.set(cf1.get() + fins);
-        }
         if !d1.get() {
           let _ = b1.send_to(buf[..n].to_vec(), srv_addr).await;
+        }
+        let mut fins = 0_u32;
+        {
+          let mut end_map = ce1.borrow_mut();
+          for fr in &parsed {
+            if let Frame::Stream {
+              id,
+              offset,
+              fin,
+              data,
+            } = fr
+            {
+              let end = offset.saturating_add(data.len() as u64);
+              let prev = end_map.get(id).copied().unwrap_or(0);
+              end_map.insert(*id, prev.max(end));
+              if *fin {
+                fins += 1;
+              }
+            }
+          }
+        }
+        if fins > 0 {
+          cf1.set(cf1.get() + fins);
         }
       }
     });
@@ -273,6 +293,7 @@ impl UdpProxy {
       server_dcid,
       srv_frames,
       cli_fin_cnt,
+      cli_stream_end,
       drop_cli_to_srv,
       drop_stop_sending,
       stop,
@@ -477,7 +498,16 @@ fn r5l2_21_partial_read_then_reset_and_drop_never_double_counts_max_data() {
     let mut buf = vec![0_u8; STREAM_WIN / 2];
     must_ok(s0.recv_exact_into(&mut buf).await, "read 0 half");
     must_ok(c0.send(&half).await, "send 0 tail");
-    sleep(Duration::from_millis(20)).await;
+    for _ in 0..500 {
+      if proxy.cli_stream_end.borrow().get(&0).copied().unwrap_or(0) >= STREAM_WIN as u64 {
+        break;
+      }
+      sleep(Duration::from_millis(1)).await;
+    }
+    assert_eq!(
+      proxy.cli_stream_end.borrow().get(&0).copied().unwrap_or(0),
+      STREAM_WIN as u64
+    );
     drop(c0);
     assert!(matches!(s0.read_to_end().await, Err(Error::StreamReset(0))));
     sleep(Duration::from_millis(25)).await;
@@ -512,8 +542,31 @@ fn r5l2_21_partial_read_then_reset_and_drop_never_double_counts_max_data() {
     must_ok(c4.send_and_finish(&full).await, "send 4");
     let mut s4 = must_ok(srv_conn.accept_bidi().await, "accept 4");
     must_ok(s4.recv_exact_into(&mut buf).await, "read 4 half");
+    for _ in 0..500 {
+      if proxy.cli_fin_cnt.get() >= 1
+        && proxy.cli_stream_end.borrow().get(&4).copied().unwrap_or(0) >= STREAM_WIN as u64
+      {
+        break;
+      }
+      sleep(Duration::from_millis(1)).await;
+    }
+    assert!(
+      proxy.cli_fin_cnt.get() >= 1,
+      "client must transmit full 256 KiB before drop(s4)"
+    );
     drop(s4);
-    sleep(Duration::from_millis(30)).await;
+    for _ in 0..500 {
+      if proxy
+        .srv_frames
+        .borrow()
+        .iter()
+        .any(|fr| matches!(fr, Frame::MaxData(_)))
+      {
+        break;
+      }
+      sleep(Duration::from_millis(1)).await;
+    }
+    sleep(Duration::from_millis(10)).await;
 
     let max_data_li: Vec<u64> = proxy
       .srv_frames
