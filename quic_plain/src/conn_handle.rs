@@ -94,7 +94,7 @@ impl<D: UdpDriver + 'static> PlainConn<D> {
       let limit = conn.peer_max_streams_bidi;
       if conn.streams_blocked_at != Some(limit) {
         conn.streams_blocked_at = Some(limit);
-        conn.ctrl_li.push_back(Frame::StreamsBlocked {
+        conn.push_ctrl_dedup(Frame::StreamsBlocked {
           dir: Dir::Bidi,
           limit,
         });

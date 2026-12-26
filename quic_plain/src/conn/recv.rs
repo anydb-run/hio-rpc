@@ -311,6 +311,9 @@ impl ConnState {
           }
           self.try_reclaim_stream(id);
         }
+        Frame::StopSending { id, .. } => {
+          self.remove_drain_stop_pending(id);
+        }
         _ => {}
       }
     }
@@ -339,9 +342,12 @@ impl ConnState {
         .stream_map
         .get(id)
         .is_some_and(|st| st.send.reset.is_some() && !st.reset_acked),
-      Frame::StopSending { id, .. } => self.stream_map.get(id).is_some_and(|st| {
-        st.recv.stop_sent && st.recv.asm.final_size.is_none() && st.recv.reset.is_none()
-      }),
+      Frame::StopSending { id, .. } => {
+        self.drain_stop_pending.contains(id)
+          || self.stream_map.get(id).is_some_and(|st| {
+            st.recv.stop_sent && st.recv.asm.final_size.is_none() && st.recv.reset.is_none()
+          })
+      }
       Frame::DataBlocked(limit) => self.conn_blocked_at == Some(*limit),
       Frame::StreamDataBlocked { id, limit } => self
         .stream_map
@@ -419,8 +425,9 @@ impl ConnState {
       }
       if self.is_server && endpoint_draining {
         let seq = id / 4;
-        if !self.drain_rejected.contains(seq) && self.ctrl_li.len() < MAX_DRAIN_STOP_QUEUE {
+        if !self.drain_rejected.contains(seq) && self.ctrl.len() < MAX_DRAIN_STOP_QUEUE {
           self.drain_rejected.insert(seq);
+          self.track_drain_stop_pending(id);
           self.push_ctrl_dedup(Frame::StopSending { id, code: 0 });
         }
         return true;

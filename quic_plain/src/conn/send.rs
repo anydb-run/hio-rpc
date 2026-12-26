@@ -204,7 +204,7 @@ impl ConnState {
     ack_due
       || !self.probe_li[SPACE_DATA].is_empty()
       || !self.retry_li[SPACE_DATA].is_empty()
-      || !self.ctrl_li.is_empty()
+      || !self.ctrl.is_empty()
       || !self.send_ready.is_empty()
   }
 
@@ -278,93 +278,6 @@ impl ConnState {
     Some(pkt)
   }
 
-  /// Enqueues a control frame while deduplicating and keeping only the latest per key.
-  pub(crate) fn push_ctrl_dedup(&mut self, frame: Frame) {
-    match frame {
-      Frame::MaxData(max) => {
-        if self
-          .ctrl_li
-          .iter()
-          .any(|f| matches!(f, Frame::MaxData(old) if *old >= max))
-        {
-          return;
-        }
-        self
-          .ctrl_li
-          .retain(|f| !matches!(f, Frame::MaxData(old) if *old < max));
-        self.ctrl_li.push_front(Frame::MaxData(max));
-      }
-      Frame::MaxStreamData { id, max } => {
-        if self.ctrl_li.iter().any(
-          |f| matches!(f, Frame::MaxStreamData { id: eid, max: old } if *eid == id && *old >= max),
-        ) {
-          return;
-        }
-        self.ctrl_li.retain(
-          |f| !matches!(f, Frame::MaxStreamData { id: eid, max: old } if *eid == id && *old < max),
-        );
-        self.ctrl_li.push_front(Frame::MaxStreamData { id, max });
-      }
-      Frame::MaxStreams { dir, max } => {
-        if self.ctrl_li.iter().any(
-          |f| matches!(f, Frame::MaxStreams { dir: ed, max: old } if *ed == dir && *old >= max),
-        ) {
-          return;
-        }
-        self.ctrl_li.retain(
-          |f| !matches!(f, Frame::MaxStreams { dir: ed, max: old } if *ed == dir && *old < max),
-        );
-        self.ctrl_li.push_front(Frame::MaxStreams { dir, max });
-      }
-      Frame::HandshakeDone => {
-        if !self
-          .ctrl_li
-          .iter()
-          .any(|f| matches!(f, Frame::HandshakeDone))
-        {
-          self.ctrl_li.push_front(Frame::HandshakeDone);
-        }
-      }
-      Frame::DataBlocked(limit) => {
-        self.ctrl_li.retain(|f| !matches!(f, Frame::DataBlocked(_)));
-        self.ctrl_li.push_back(Frame::DataBlocked(limit));
-      }
-      Frame::StreamDataBlocked { id, limit } => {
-        self
-          .ctrl_li
-          .retain(|f| !matches!(f, Frame::StreamDataBlocked { id: eid, .. } if *eid == id));
-        self
-          .ctrl_li
-          .push_back(Frame::StreamDataBlocked { id, limit });
-      }
-      Frame::StreamsBlocked { dir, limit } => {
-        self
-          .ctrl_li
-          .retain(|f| !matches!(f, Frame::StreamsBlocked { dir: ed, .. } if *ed == dir));
-        self.ctrl_li.push_back(Frame::StreamsBlocked { dir, limit });
-      }
-      Frame::ResetStream { id, .. } => {
-        if !self
-          .ctrl_li
-          .iter()
-          .any(|f| matches!(f, Frame::ResetStream { id: eid, .. } if *eid == id))
-        {
-          self.ctrl_li.push_back(frame);
-        }
-      }
-      Frame::StopSending { id, .. } => {
-        if !self
-          .ctrl_li
-          .iter()
-          .any(|f| matches!(f, Frame::StopSending { id: eid, .. } if *eid == id))
-        {
-          self.ctrl_li.push_back(frame);
-        }
-      }
-      other => self.ctrl_li.push_back(other),
-    }
-  }
-
   /// Packs and emits one 1-RTT short-header packet, returning `true` if emitted.
   fn emit_short(&mut self, ctx: &mut TxCtx<'_>, ctrl_over_cwnd_left: &mut usize) -> bool {
     let pn = self.next_pn[SPACE_DATA];
@@ -382,7 +295,7 @@ impl ConnState {
     let allow_ctrl = cwnd_ok || *ctrl_over_cwnd_left > 0;
     let other_work = !self.probe_li[SPACE_DATA].is_empty()
       || (cwnd_ok && !self.retry_li[SPACE_DATA].is_empty())
-      || (allow_ctrl && !self.ctrl_li.is_empty())
+      || (allow_ctrl && !self.ctrl.is_empty())
       || (cwnd_ok && !self.send_ready.is_empty());
     let ack_due = self.ack_pending[SPACE_DATA] && self.ack_deadline.is_some_and(|d| d <= ctx.now);
     if (ack_due || (self.ack_pending[SPACE_DATA] && other_work))
@@ -405,7 +318,7 @@ impl ConnState {
     // Control frames bypass full cwnd with a bounded single-pass packet budget,
     // and cap per-packet byte share while data streams are queued so bulk resets
     // cannot starve active streams or inflate bytes_in_flight unchecked.
-    if allow_ctrl && !self.ctrl_li.is_empty() {
+    if allow_ctrl && !self.ctrl.is_empty() {
       let has_data = !self.retry_li[SPACE_DATA].is_empty() || !self.send_ready.is_empty();
       let ctrl_cap = if cwnd_ok && has_data {
         cap.min(ctx.scratch.payload.len().saturating_add((cap / 2).max(128)))
@@ -413,9 +326,7 @@ impl ConnState {
         cap
       };
       let before_ctrl = ctx.scratch.payload.len();
-      let mut ctrl_q = mem::take(&mut self.ctrl_li);
-      self.pack_frame_queue(&mut ctrl_q, ctrl_cap, ctx.scratch, &mut ack_eliciting);
-      self.ctrl_li = ctrl_q;
+      self.pack_ctrl_frames(ctrl_cap, ctx.scratch, &mut ack_eliciting);
       if !cwnd_ok && ctx.scratch.payload.len() > before_ctrl {
         *ctrl_over_cwnd_left -= 1;
       }

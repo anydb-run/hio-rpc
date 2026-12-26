@@ -233,9 +233,9 @@ impl<D: UdpDriver + 'static> PlainStream<D> {
         let n = st.recv.asm.read(dst);
         st.recv_waker.clear();
         guard.armed = false;
-        let prev_ctrl = conn.ctrl_li.len();
+        let prev_ctrl = conn.ctrl.len();
         conn.on_stream_bytes_read(self.id, n as u64);
-        let notify = conn.ctrl_li.len() > prev_ctrl;
+        let notify = conn.ctrl.len() > prev_ctrl;
         return Poll::Ready((Ok(n), notify));
       }
       if st.recv.asm.complete() {
@@ -320,9 +320,9 @@ impl<D: UdpDriver + 'static> PlainStream<D> {
         buf.truncate(n);
         st.recv_waker.clear();
         guard.armed = false;
-        let prev_ctrl = conn.ctrl_li.len();
+        let prev_ctrl = conn.ctrl.len();
         conn.on_stream_bytes_read(self.id, n as u64);
-        let notify = conn.ctrl_li.len() > prev_ctrl;
+        let notify = conn.ctrl.len() > prev_ctrl;
         return Poll::Ready((Ok(buf), notify));
       }
       if st.recv.asm.complete() {

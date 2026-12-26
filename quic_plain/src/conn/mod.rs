@@ -1,5 +1,6 @@
 //! Per-connection state machine for plaintext QUIC transport.
 
+mod ctrl;
 mod recv;
 mod send;
 
@@ -11,6 +12,7 @@ use std::{
   time::{Duration, Instant},
 };
 
+use ctrl::CtrlQueue;
 use hio_quic_core::{
   dcid::{DCID_LEN, DCID_TAG, Dcid, DcidRoute, SUFFIX_LEN},
   error::Error,
@@ -20,7 +22,7 @@ use hio_quic_core::{
   stream::{RecvSide, RetiredSet, SendSide},
   transport::{MAX_STREAM_CNT, TransportParam},
 };
-use ihash::{HashMap, HashMapExt};
+use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 pub(crate) use recv::ShortPkt;
 pub(crate) use send::{TxCtx, TxScratch};
 
@@ -57,6 +59,8 @@ pub(crate) const MAX_ACK_RANGES: usize = 32;
 pub(crate) const MAX_RECV_PN_TRACK: usize = 512;
 /// Maximum distance behind `largest_recv` retained in `recv_pn`.
 pub(crate) const MAX_RECV_PN_SPAN: u64 = 2048;
+/// Bounded capacity for unacked drain-rejected `STOP_SENDING` stream IDs.
+const MAX_DRAIN_STOP_PENDING: usize = 256;
 
 /// Configuration for a plaintext QUIC endpoint.
 #[derive(Debug, Clone, Copy)]
@@ -259,6 +263,9 @@ pub(crate) struct StreamEntry {
   pub(crate) handle_dropped: bool,
   pub(crate) recv_reported: bool,
   pub(crate) reset_acked: bool,
+  pub(crate) pending_max_stream_data: Option<u64>,
+  pub(crate) pending_stream_blocked: Option<u64>,
+  pub(crate) ctrl_reset_queued: bool,
 }
 
 impl StreamEntry {
@@ -271,6 +278,9 @@ impl StreamEntry {
       handle_dropped: false,
       recv_reported: false,
       reset_acked: false,
+      pending_max_stream_data: None,
+      pending_stream_blocked: None,
+      ctrl_reset_queued: false,
     }
   }
 
@@ -306,7 +316,7 @@ pub(crate) struct ConnState {
   pub(crate) recovery: Recovery,
   pub(crate) probe_li: [VecDeque<Frame>; SPACE_CNT],
   pub(crate) retry_li: [VecDeque<Frame>; SPACE_CNT],
-  pub(crate) ctrl_li: VecDeque<Frame>,
+  pub(crate) ctrl: CtrlQueue,
   pub(crate) initial_pending: bool,
   pub(crate) handshake_retry_at: Option<Instant>,
   pub(crate) handshake_deadline: Instant,
@@ -328,6 +338,8 @@ pub(crate) struct ConnState {
   pub(crate) reclaimed_client: RetiredSet,
   pub(crate) reclaimed_server: RetiredSet,
   pub(crate) drain_rejected: RetiredSet,
+  pub(crate) drain_stop_pending: HashSet<u64>,
+  pub(crate) drain_stop_order: VecDeque<u64>,
   pub(crate) send_ready: VecDeque<u64>,
   pub(crate) conn_blocked_streams: VecDeque<u64>,
   pub(crate) accept_q: VecDeque<u64>,
@@ -379,7 +391,7 @@ impl ConnState {
       recovery,
       probe_li: Default::default(),
       retry_li: Default::default(),
-      ctrl_li: VecDeque::new(),
+      ctrl: CtrlQueue::default(),
       initial_pending: true,
       handshake_retry_at: None,
       handshake_deadline: now + cfg.handshake_timeout,
@@ -402,6 +414,8 @@ impl ConnState {
       reclaimed_client: RetiredSet::default(),
       reclaimed_server: RetiredSet::default(),
       drain_rejected: RetiredSet::default(),
+      drain_stop_pending: HashSet::new(),
+      drain_stop_order: VecDeque::new(),
       send_ready: VecDeque::new(),
       conn_blocked_streams: VecDeque::new(),
       accept_q: VecDeque::new(),
@@ -477,7 +491,9 @@ impl ConnState {
       self.phase = ConnPhase::Closing;
       self.probe_li[SPACE_DATA].clear();
       self.retry_li[SPACE_DATA].clear();
-      self.ctrl_li.clear();
+      self.ctrl.clear();
+      self.drain_stop_pending.clear();
+      self.drain_stop_order.clear();
       self.send_ready.clear();
     } else if !send_frame {
       self.phase = ConnPhase::Closed;
@@ -485,7 +501,9 @@ impl ConnState {
       self.close_deadline = None;
       self.probe_li[SPACE_DATA].clear();
       self.retry_li[SPACE_DATA].clear();
-      self.ctrl_li.clear();
+      self.ctrl.clear();
+      self.drain_stop_pending.clear();
+      self.drain_stop_order.clear();
       self.send_ready.clear();
     }
     self.wake_all_waiters();
@@ -495,6 +513,38 @@ impl ConnState {
   pub(crate) fn close_with_error(&mut self, err: &Error, now: Instant, send_frame: bool) {
     let kind = CloseKind::from_error(err);
     self.close_with_kind(kind, now, send_frame);
+  }
+
+  /// Records a drain-rejected stream ID whose `STOP_SENDING` awaits peer ACK.
+  pub(crate) fn track_drain_stop_pending(&mut self, id: u64) {
+    if !self.drain_stop_pending.insert(id) {
+      return;
+    }
+    self.drain_stop_order.push_back(id);
+    while self.drain_stop_pending.len() > MAX_DRAIN_STOP_PENDING {
+      let Some(evict) = self.drain_stop_order.pop_front() else {
+        break;
+      };
+      self.drain_stop_pending.remove(&evict);
+    }
+    while self.drain_stop_order.len() > MAX_DRAIN_STOP_PENDING * 2 {
+      let Some(front) = self.drain_stop_order.front().copied() else {
+        break;
+      };
+      if self.drain_stop_pending.contains(&front) {
+        break;
+      }
+      self.drain_stop_order.pop_front();
+    }
+  }
+
+  /// Clears a drain-rejected stream ID once its `STOP_SENDING` has been ACKed.
+  #[inline]
+  pub(crate) fn remove_drain_stop_pending(&mut self, id: u64) {
+    self.drain_stop_pending.remove(&id);
+    if self.drain_stop_pending.is_empty() {
+      self.drain_stop_order.clear();
+    }
   }
 
   /// Returns whether `id` has already been reclaimed.
