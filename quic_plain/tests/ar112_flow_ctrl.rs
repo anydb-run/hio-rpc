@@ -516,3 +516,88 @@ fn ur5_09_bulk_ctrl_enqueue_stays_linear_and_prioritizes_max_updates() {
     p.proxy.finish();
   });
 }
+
+#[test]
+fn ur6_02_drain_stop_order_compacts_when_head_remains_unacked() {
+  run(async {
+    const HEAD_ID: u64 = 4;
+    const MAX_DRAIN_STOP_PENDING: usize = 256;
+    const EXTRA_STREAMS: usize = MAX_DRAIN_STOP_PENDING * 3 + 32;
+    let p = setup_pair(1 << 20, 256 * 1024, 2048).await;
+    let (mut c0, mut s0) = p.open_and_recv(b"seed").await;
+
+    // Pre-open client handles before the server sets the peer_draining bit on wire.
+    let mut c_head = must_ok(p.cli_conn.open_bidi(), "open head 4");
+    let mut tail_streams = Vec::with_capacity(EXTRA_STREAMS);
+    for _ in 0..EXTRA_STREAMS {
+      tail_streams.push(must_ok(p.cli_conn.open_bidi(), "open tail stream"));
+    }
+    p.srv_ep.begin_drain();
+
+    // Pin stream 4 at the head of `drain_stop_order` by dropping every `StopSending { id: 4 }`.
+    p.proxy.st.borrow_mut().drop_stop_id = Some(HEAD_ID);
+    must_ok(c_head.send(b"hold").await, "send head 4");
+    wait_until(
+      || p.srv_conn.drain_stop_queue_lens().0 >= 1,
+      "stream 4 recorded in drain_stop_pending",
+    )
+    .await;
+
+    // Trigger > 3 * MAX_DRAIN_STOP_PENDING subsequent rejected streams that are ACKed normally.
+    let mut max_order_seen = 0_usize;
+    for chunk in tail_streams.chunks_mut(16) {
+      for cs in chunk {
+        must_ok(cs.send(b"r").await, "send tail");
+      }
+      ack_gap_probe(&mut c0, &mut s0, b"a").await;
+      let (pending, order_len) = p.srv_conn.drain_stop_queue_lens();
+      max_order_seen = max_order_seen.max(order_len);
+      assert!(
+        pending <= MAX_DRAIN_STOP_PENDING,
+        "drain_stop_pending exceeded cap: {pending}"
+      );
+      assert!(
+        order_len <= MAX_DRAIN_STOP_PENDING * 2 + 1,
+        "drain_stop_order grew unbounded: {order_len}"
+      );
+    }
+
+    let flush_deadline = Instant::now() + Duration::from_secs(4);
+    while p.srv_conn.drain_stop_queue_lens().0 > 1 && Instant::now() < flush_deadline {
+      ack_gap_probe(&mut c0, &mut s0, b"b").await;
+      sleep(Duration::from_millis(10)).await;
+    }
+    let (pending_after, order_after) = p.srv_conn.drain_stop_queue_lens();
+    assert_eq!(pending_after, 1);
+    assert!(
+      order_after <= MAX_DRAIN_STOP_PENDING * 2,
+      "drain_stop_order not compacted: {order_after}"
+    );
+    assert!(
+      max_order_seen <= MAX_DRAIN_STOP_PENDING * 2 + 1,
+      "max_order_seen={max_order_seen}"
+    );
+
+    // Release stream 4's StopSending and verify loss recovery still terminates stream 4 cleanly.
+    p.proxy.st.borrow_mut().drop_stop_id = None;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+      let outcome = c_head.send(b"more").await;
+      if let Err(Error::StreamStop(0)) = outcome {
+        break;
+      }
+      assert!(
+        outcome.is_ok() && Instant::now() < deadline,
+        "expected Error::StreamStop(0), got {outcome:?}"
+      );
+      sleep(Duration::from_millis(5)).await;
+    }
+    ack_gap_probe(&mut c0, &mut s0, b"done").await;
+    wait_until(
+      || p.srv_conn.drain_stop_queue_lens() == (0, 0),
+      "all drain stops cleared after ACK",
+    )
+    .await;
+    p.proxy.finish();
+  });
+}

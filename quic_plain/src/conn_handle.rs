@@ -81,6 +81,12 @@ impl<D: UdpDriver + 'static> PlainConn<D> {
     self.conn.borrow().pending_waiter_cnt()
   }
 
+  /// Returns `(pending_cnt, order_queue_len)` for drain-rejected `STOP_SENDING` tracking.
+  #[must_use]
+  pub fn drain_stop_queue_lens(&self) -> (usize, usize) {
+    self.conn.borrow().drain_stop_queue_lens()
+  }
+
   /// Opens a new bidirectional stream.
   pub fn open_bidi(&self) -> Result<PlainStream<D>> {
     let mut conn = self.conn.borrow_mut();

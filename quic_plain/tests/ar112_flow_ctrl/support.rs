@@ -198,6 +198,7 @@ pub(crate) struct ProxyState {
   pub(crate) cli_frames: Vec<Frame>,
   pub(crate) drop_cli_to_srv: bool,
   pub(crate) drop_stop_sending: bool,
+  pub(crate) drop_stop_id: Option<u64>,
   pub(crate) drop_cli_blocked_once: bool,
   pub(crate) cli_blocked_dropped: bool,
   pub(crate) drop_srv_max_data_cnt: u32,
@@ -229,7 +230,12 @@ impl ProxyState {
       .iter()
       .any(|fr| matches!(fr, Frame::StopSending { .. }));
     let has_md = frames.iter().any(|fr| matches!(fr, Frame::MaxData(_)));
-    let mut drop_pkt = self.drop_stop_sending && has_stop;
+    let mut drop_pkt = (self.drop_stop_sending && has_stop)
+      || self.drop_stop_id.is_some_and(|target| {
+        frames
+          .iter()
+          .any(|fr| matches!(fr, Frame::StopSending { id, .. } if *id == target))
+      });
     if !drop_pkt && has_md && self.drop_srv_max_data_cnt > 0 {
       self.drop_srv_max_data_cnt -= 1;
       drop_pkt = true;

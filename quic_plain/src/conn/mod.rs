@@ -527,14 +527,10 @@ impl ConnState {
       };
       self.drain_stop_pending.remove(&evict);
     }
-    while self.drain_stop_order.len() > MAX_DRAIN_STOP_PENDING * 2 {
-      let Some(front) = self.drain_stop_order.front().copied() else {
-        break;
-      };
-      if self.drain_stop_pending.contains(&front) {
-        break;
-      }
-      self.drain_stop_order.pop_front();
+    if self.drain_stop_order.len() > MAX_DRAIN_STOP_PENDING * 2 {
+      self
+        .drain_stop_order
+        .retain(|pending| self.drain_stop_pending.contains(pending));
     }
   }
 
@@ -545,6 +541,12 @@ impl ConnState {
     if self.drain_stop_pending.is_empty() {
       self.drain_stop_order.clear();
     }
+  }
+
+  /// Returns `(pending_cnt, order_queue_len)` for drain-rejected `STOP_SENDING` tracking.
+  #[inline]
+  pub(crate) fn drain_stop_queue_lens(&self) -> (usize, usize) {
+    (self.drain_stop_pending.len(), self.drain_stop_order.len())
   }
 
   /// Returns whether `id` has already been reclaimed.
