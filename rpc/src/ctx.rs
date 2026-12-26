@@ -2,6 +2,7 @@
 
 use std::time::{Duration, Instant};
 
+use hio_ctrl::DeadlineCheck;
 use hio_sync::{AbortFut, AbortToken};
 
 use crate::error::{RpcErr, RpcResult};
@@ -27,6 +28,12 @@ impl CallBudget {
     Self { deadline }
   }
 
+  /// Returns a [`DeadlineCheck`] view anchored at this budget's deadline.
+  #[inline]
+  pub const fn as_check(self) -> DeadlineCheck {
+    DeadlineCheck::at(self.deadline)
+  }
+
   /// Returns the underlying monotonic deadline instant.
   #[inline]
   pub const fn deadline(self) -> Instant {
@@ -36,14 +43,17 @@ impl CallBudget {
   /// Returns `true` when the monotonic deadline has been reached or passed.
   #[inline]
   pub fn is_expired(self) -> bool {
-    Instant::now() >= self.deadline
+    self.as_check().is_expired(Instant::now())
   }
 
   /// Returns the remaining duration, or `None` once expired.
   #[inline]
   pub fn remaining(self) -> Option<Duration> {
     let now = Instant::now();
-    (self.deadline > now).then(|| self.deadline.duration_since(now))
+    let check = self.as_check();
+    (!check.is_expired(now))
+      .then(|| check.remaining(now))
+      .flatten()
   }
 
   /// Returns remaining budget encoded in milliseconds for wire transport.
@@ -62,7 +72,7 @@ impl CallBudget {
 /// Per-call execution context passed to [`crate::RpcHandler::handle`].
 #[derive(Clone)]
 pub struct CallCtx {
-  deadline: Option<Instant>,
+  deadline: DeadlineCheck,
   cancel: AbortToken,
   idem_key: Option<u64>,
 }
@@ -71,7 +81,7 @@ impl CallCtx {
   /// Constructs a server-side call context.
   pub fn new(deadline: Option<Instant>, cancel: AbortToken, idem_key: Option<u64>) -> Self {
     Self {
-      deadline,
+      deadline: DeadlineCheck::new(deadline),
       cancel,
       idem_key,
     }
@@ -80,21 +90,28 @@ impl CallCtx {
   /// Returns the local monotonic deadline derived from the wire timeout budget.
   #[inline]
   pub const fn deadline(&self) -> Option<Instant> {
+    self.deadline.deadline()
+  }
+
+  /// Returns a [`DeadlineCheck`] view over the server-side deadline.
+  #[inline]
+  pub const fn deadline_check(&self) -> DeadlineCheck {
     self.deadline
   }
 
   /// Returns the remaining duration before deadline expiry, if bounded.
   #[inline]
   pub fn remaining(&self) -> Option<Duration> {
-    let deadline = self.deadline?;
     let now = Instant::now();
-    (deadline > now).then(|| deadline.duration_since(now))
+    (!self.deadline.is_expired(now))
+      .then(|| self.deadline.remaining(now))
+      .flatten()
   }
 
   /// Returns `true` when a deadline is set and has already elapsed.
   #[inline]
   pub fn is_expired(&self) -> bool {
-    self.deadline.is_some_and(|d| Instant::now() >= d)
+    self.deadline.is_expired(Instant::now())
   }
 
   /// Returns `true` when cancellation was requested or the timer fired.

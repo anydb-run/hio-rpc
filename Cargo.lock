@@ -181,6 +181,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "hio_ctrl"
+version = "0.1.1"
+dependencies = [
+ "fastrand",
+ "hio_exec",
+ "hio_sync",
+ "ihash",
+ "thiserror",
+]
+
+[[package]]
 name = "hio_epoll"
 version = "0.2.2"
 dependencies = [
@@ -206,6 +217,17 @@ dependencies = [
 [[package]]
 name = "hio_fixture"
 version = "0.1.0"
+
+[[package]]
+name = "hio_fs"
+version = "0.2.3"
+dependencies = [
+ "hio_buf",
+ "hio_slab",
+ "hio_trait",
+ "libc",
+ "thiserror",
+]
 
 [[package]]
 name = "hio_http1"
@@ -281,6 +303,7 @@ version = "0.2.0"
 dependencies = [
  "hio_buf",
  "hio_exec",
+ "hio_sync",
  "hio_trait",
  "thiserror",
 ]
@@ -398,6 +421,7 @@ dependencies = [
 name = "hio_rpc"
 version = "0.2.1"
 dependencies = [
+ "hio_ctrl",
  "hio_exec",
  "hio_linux",
  "hio_mac",
@@ -436,6 +460,7 @@ dependencies = [
  "hio_buf",
  "hio_compress",
  "hio_exec",
+ "hio_fs",
  "hio_http1",
  "hio_http_base",
  "hio_net",

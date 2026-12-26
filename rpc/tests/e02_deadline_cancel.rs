@@ -52,9 +52,9 @@ fn current_net_core() -> NetCore<PlatDriver> {
 }
 use hio_quic_plain::{DcidRoute, PlainCfg, PlainEndpoint, PlainMode, PlainStream};
 use hio_rpc::{
-  AbortSource, CallBudget, CallCtx, CallOpts, FRAME_VER, IdemBegin, IdemOutcome, IdemState,
-  IdemTable, MsgKind, RetryPolicy, RpcClient, RpcErr, RpcFrame, RpcHandler, RpcResult, RpcServer,
-  ServerLimits, decode_msg, encode_msg, read_frame, send_err, write_frame,
+  AbortSource, CallBudget, CallCtx, CallOpts, ExpBackoff, FRAME_VER, IdemBegin, IdemOutcome,
+  IdemState, IdemTable, MsgKind, RetryPolicy, RpcClient, RpcErr, RpcFrame, RpcHandler, RpcResult,
+  RpcServer, ServerLimits, decode_msg, encode_msg, read_frame, send_err, write_frame,
 };
 
 const SVC: u32 = 42;
@@ -494,7 +494,7 @@ fn committed_write_lost_reply_deduplicates_via_idempotency_key() {
         RetryPolicy::new(
           Some(Duration::from_millis(500)),
           3,
-          Duration::from_millis(10),
+          ExpBackoff::new(10_000, 10_000, 0),
         ),
       )
       .await

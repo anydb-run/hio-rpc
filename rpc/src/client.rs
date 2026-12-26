@@ -5,10 +5,11 @@ use std::{
   time::{Duration, Instant},
 };
 
-use hio_exec::{Either, select, sleep, timeout};
+use hio_ctrl::{AbortableBackoff, BackoffErr, DeadlineCheck, ExpBackoff};
+use hio_exec::{Either, select, timeout};
 use hio_quic_core::recovery::PathTelemetry;
 use hio_quic_plain::{PlainConn, PlainStream};
-use hio_sync::AbortToken;
+use hio_sync::{AbortSource, AbortToken};
 use hio_trait::UdpDriver;
 
 use crate::{
@@ -79,8 +80,8 @@ pub struct RetryPolicy {
   pub per_attempt: Option<Duration>,
   /// Maximum total attempts including the initial call (clamped to `>= 1`).
   pub max_attempts: u32,
-  /// Delay between retry attempts (clamped to remaining budget).
-  pub backoff: Duration,
+  /// Exponential jittered backoff policy between retry attempts.
+  pub backoff: ExpBackoff,
 }
 
 impl Default for RetryPolicy {
@@ -88,14 +89,14 @@ impl Default for RetryPolicy {
     Self {
       per_attempt: None,
       max_attempts: 3,
-      backoff: Duration::from_millis(10),
+      backoff: ExpBackoff::cas(),
     }
   }
 }
 
 impl RetryPolicy {
-  /// Creates a policy with explicit per-attempt cap, max attempts, and backoff.
-  pub fn new(per_attempt: Option<Duration>, max_attempts: u32, backoff: Duration) -> Self {
+  /// Creates a policy with explicit per-attempt cap, max attempts, and exponential backoff.
+  pub fn new(per_attempt: Option<Duration>, max_attempts: u32, backoff: ExpBackoff) -> Self {
     Self {
       per_attempt,
       max_attempts: max_attempts.max(1),
@@ -284,19 +285,22 @@ impl<C: RpcConn> ConnRpcClient<C> {
     policy: RetryPolicy,
   ) -> RpcResult<Resp> {
     let attempts = policy.max_attempts.max(1);
+    let inert_abort = AbortSource::new().token();
+    let cancel_token = opts.cancel.as_ref().unwrap_or(&inert_abort);
+    let budget_check = opts
+      .budget
+      .map_or(DeadlineCheck::EMPTY, CallBudget::as_check);
+    let mut backoff = AbortableBackoff::from_check(policy.backoff, budget_check, cancel_token);
     let mut last_err = RpcErr::Timeout;
     for attempt in 0..attempts {
-      if opts.cancel.as_ref().is_some_and(AbortToken::is_aborted) {
+      if cancel_token.is_aborted() {
         return Err(RpcErr::Canceled);
       }
-      if opts.budget.is_some_and(CallBudget::is_expired) {
+      if budget_check.is_expired(Instant::now()) {
         return Err(RpcErr::Timeout);
       }
       let attempt_opts = match (opts.budget, policy.per_attempt) {
         (Some(b), Some(per)) => {
-          if b.is_expired() {
-            return Err(RpcErr::Timeout);
-          }
           let cap_deadline = b.deadline().min(Instant::now() + per);
           opts
             .clone()
@@ -319,20 +323,11 @@ impl<C: RpcConn> ConnRpcClient<C> {
           if attempt + 1 >= attempts {
             break;
           }
-          if !policy.backoff.is_zero() {
-            let wait_dur = match opts.budget {
-              Some(b) => match b.remaining() {
-                Some(rem_after) => policy.backoff.min(rem_after),
-                None => return Err(RpcErr::Timeout),
-              },
-              None => policy.backoff,
-            };
-            match opts.cancel {
-              Some(ref token) => match select(sleep(wait_dur), token.aborted()).await {
-                Either::Left(()) => {}
-                Either::Right(()) => return Err(RpcErr::Canceled),
-              },
-              None => sleep(wait_dur).await,
+          if policy.backoff.cap_us() > 0 {
+            match backoff.wait().await {
+              Ok(_slept) => {}
+              Err(BackoffErr::Aborted) => return Err(RpcErr::Canceled),
+              Err(BackoffErr::TimedOut) => return Err(RpcErr::Timeout),
             }
           }
         }

@@ -18,8 +18,8 @@ use hio_mac::MacDriver as PlatDriver;
 use hio_net::NetCore;
 use hio_quic_plain::{DcidRoute, PlainCfg, PlainEndpoint, PlainMode, PlainStream};
 use hio_rpc::{
-  CallBudget, CallCtx, CallOpts, MsgKind, RetryPolicy, RpcClient, RpcErr, RpcFrame, RpcHandler,
-  RpcResult, RpcServer, write_frame,
+  CallBudget, CallCtx, CallOpts, ExpBackoff, MsgKind, RetryPolicy, RpcClient, RpcErr, RpcFrame,
+  RpcHandler, RpcResult, RpcServer, write_frame,
 };
 use hio_trait::{DriverCfg, UdpDriver};
 use hio_udp::UdpSock;
@@ -214,7 +214,7 @@ fn client_deadline_fires_against_silent_stalled_server_and_is_closed_tracks_life
         RetryPolicy::new(
           Some(Duration::from_millis(60)),
           5,
-          Duration::from_millis(10),
+          ExpBackoff::new(10_000, 10_000, 0),
         ),
       )
       .await;
