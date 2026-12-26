@@ -39,10 +39,6 @@ thiserror = "2.0.21"
 version = "0.2.4"
 path = "../../core/buf"
 
-[dependencies.hio_quic_dcid]
-version = "0.1.1"
-path = "../quic_dcid"
-
 [dependencies.hio_quic_core]
 version = "0.1.1"
 path = "../quic_core"
@@ -94,6 +90,10 @@ features = ["udp"]
 [dev-dependencies.hio_fixture]
 version = "0.1.0"
 path = "../../core/test/fixture"
+
+[dev-dependencies.hio_quic_dcid]
+version = "0.1.1"
+path = "../quic_dcid"
 
 # These targets exercise the crate-internal test API, which is exported only
 # when the `test-support` feature is on.
