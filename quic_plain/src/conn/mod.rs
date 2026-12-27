@@ -544,6 +544,8 @@ impl ConnState {
   }
 
   /// Returns `(pending_cnt, order_queue_len)` for drain-rejected `STOP_SENDING` tracking.
+  #[cfg(feature = "test-support")]
+  #[doc(hidden)]
   #[inline]
   pub(crate) fn drain_stop_queue_lens(&self) -> (usize, usize) {
     (self.drain_stop_pending.len(), self.drain_stop_order.len())

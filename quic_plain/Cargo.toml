@@ -21,6 +21,10 @@ workspace = true
 [package.metadata.docs.rs]
 all-features = true
 
+[features]
+default = []
+test-support = []
+
 [lints]
 workspace = true
 

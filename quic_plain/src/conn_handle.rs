@@ -82,6 +82,8 @@ impl<D: UdpDriver + 'static> PlainConn<D> {
   }
 
   /// Returns `(pending_cnt, order_queue_len)` for drain-rejected `STOP_SENDING` tracking.
+  #[cfg(feature = "test-support")]
+  #[doc(hidden)]
   #[must_use]
   pub fn drain_stop_queue_lens(&self) -> (usize, usize) {
     self.conn.borrow().drain_stop_queue_lens()

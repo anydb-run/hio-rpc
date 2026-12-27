@@ -537,46 +537,73 @@ fn ur6_02_drain_stop_order_compacts_when_head_remains_unacked() {
     // Pin stream 4 at the head of `drain_stop_order` by dropping every `StopSending { id: 4 }`.
     p.proxy.st.borrow_mut().drop_stop_id = Some(HEAD_ID);
     must_ok(c_head.send(b"hold").await, "send head 4");
+    #[cfg(feature = "test-support")]
     wait_until(
       || p.srv_conn.drain_stop_queue_lens().0 >= 1,
-      "stream 4 recorded in drain_stop_pending",
+      "stream 4 drain stop pending",
     )
     .await;
+    #[cfg(not(feature = "test-support"))]
+    p.proxy
+      .wait_srv(
+        |f| matches!(f, Frame::StopSending { id: HEAD_ID, .. }),
+        "stream 4 StopSending emitted",
+      )
+      .await;
 
-    // Trigger > 3 * MAX_DRAIN_STOP_PENDING subsequent rejected streams that are ACKed normally.
+    // Trigger > 3 * MAX_DRAIN_STOP_PENDING subsequent rejected streams.
+    #[cfg(feature = "test-support")]
     let mut max_order_seen = 0_usize;
     for chunk in tail_streams.chunks_mut(16) {
       for cs in chunk {
         must_ok(cs.send(b"r").await, "send tail");
       }
       ack_gap_probe(&mut c0, &mut s0, b"a").await;
-      let (pending, order_len) = p.srv_conn.drain_stop_queue_lens();
-      max_order_seen = max_order_seen.max(order_len);
-      assert!(
-        pending <= MAX_DRAIN_STOP_PENDING,
-        "drain_stop_pending exceeded cap: {pending}"
-      );
-      assert!(
-        order_len <= MAX_DRAIN_STOP_PENDING * 2 + 1,
-        "drain_stop_order grew unbounded: {order_len}"
-      );
+      #[cfg(feature = "test-support")]
+      {
+        let order_bound = MAX_DRAIN_STOP_PENDING * 2 + 1;
+        let (pending, order_len) = p.srv_conn.drain_stop_queue_lens();
+        assert!(
+          pending <= MAX_DRAIN_STOP_PENDING,
+          "pending {pending} > {MAX_DRAIN_STOP_PENDING}"
+        );
+        assert!(
+          order_len <= order_bound,
+          "order_len {order_len} > {order_bound}"
+        );
+        max_order_seen = max_order_seen.max(order_len);
+      }
     }
 
-    let flush_deadline = Instant::now() + Duration::from_secs(4);
-    while p.srv_conn.drain_stop_queue_lens().0 > 1 && Instant::now() < flush_deadline {
-      ack_gap_probe(&mut c0, &mut s0, b"b").await;
-      sleep(Duration::from_millis(10)).await;
+    // Every tail drain-rejected stream must have emitted its own `StopSending`.
+    wait_until(
+      || p.proxy.stop_ids(8).len() == EXTRA_STREAMS,
+      "tail drain-rejected StopSending emitted",
+    )
+    .await;
+    #[cfg(feature = "test-support")]
+    {
+      let flush_deadline = Instant::now() + Duration::from_secs(4);
+      while p.srv_conn.drain_stop_queue_lens().0 > 1 && Instant::now() < flush_deadline {
+        ack_gap_probe(&mut c0, &mut s0, b"b").await;
+        sleep(Duration::from_millis(10)).await;
+      }
+      let order_after_bound = MAX_DRAIN_STOP_PENDING * 2;
+      let max_order_bound = MAX_DRAIN_STOP_PENDING * 2 + 1;
+      let (pending_after, order_after) = p.srv_conn.drain_stop_queue_lens();
+      assert_eq!(pending_after, 1, "only the head stream stays pending");
+      assert!(
+        order_after <= order_after_bound,
+        "order_after {order_after} > {order_after_bound}"
+      );
+      assert!(
+        max_order_seen <= max_order_bound,
+        "max_order_seen {max_order_seen} > {max_order_bound}"
+      );
     }
-    let (pending_after, order_after) = p.srv_conn.drain_stop_queue_lens();
-    assert_eq!(pending_after, 1);
-    assert!(
-      order_after <= MAX_DRAIN_STOP_PENDING * 2,
-      "drain_stop_order not compacted: {order_after}"
-    );
-    assert!(
-      max_order_seen <= MAX_DRAIN_STOP_PENDING * 2 + 1,
-      "max_order_seen={max_order_seen}"
-    );
+    #[cfg(not(feature = "test-support"))]
+    ack_gap_probe(&mut c0, &mut s0, b"b").await;
+    assert_eq!(p.srv_conn.active_stream_cnt(), 1);
 
     // Release stream 4's StopSending and verify loss recovery still terminates stream 4 cleanly.
     p.proxy.st.borrow_mut().drop_stop_id = None;
@@ -593,11 +620,20 @@ fn ur6_02_drain_stop_order_compacts_when_head_remains_unacked() {
       sleep(Duration::from_millis(5)).await;
     }
     ack_gap_probe(&mut c0, &mut s0, b"done").await;
+    #[cfg(feature = "test-support")]
     wait_until(
       || p.srv_conn.drain_stop_queue_lens() == (0, 0),
       "all drain stops cleared after ACK",
     )
     .await;
+    p.proxy.clear();
+    ack_gap_probe(&mut c0, &mut s0, b"idle").await;
+    sleep(Duration::from_millis(30)).await;
+    assert_eq!(
+      p.proxy
+        .cnt_srv(|f| matches!(f, Frame::StopSending { id: HEAD_ID, .. })),
+      0
+    );
     p.proxy.finish();
   });
 }
