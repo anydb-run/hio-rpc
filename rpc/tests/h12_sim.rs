@@ -243,20 +243,12 @@ impl RpcStream for DummyStream {
     0
   }
 
-  async fn send(&mut self, _data: &[u8]) -> RpcResult<()> {
+  async fn send_pair(&mut self, _head: &[u8], _body: &[u8], _finish: bool) -> RpcResult<()> {
     Ok(())
   }
 
-  async fn finish(&mut self) -> RpcResult<()> {
-    Ok(())
-  }
-
-  async fn send_and_finish(&mut self, _data: &[u8]) -> RpcResult<()> {
-    Ok(())
-  }
-
-  async fn recv_chunk(&mut self, _max_len: usize) -> RpcResult<Vec<u8>> {
-    Ok(Vec::new())
+  async fn recv_chunk_into(&mut self, _dst: &mut [u8]) -> RpcResult<usize> {
+    Ok(0)
   }
 
   async fn recv_exact(&mut self, _len: usize) -> RpcResult<Vec<u8>> {

@@ -2,7 +2,7 @@
 
 use std::{future::Future, net::SocketAddr};
 
-use hio_quic_core::recovery::PathTelemetry;
+use hio_quic_core::{error::Error as QuicErr, recovery::PathTelemetry};
 use hio_quic_plain::{PlainConn, PlainStream};
 use hio_trait::UdpDriver;
 
@@ -16,52 +16,17 @@ pub trait RpcStream {
   /// Returns the transport-local stream identifier.
   fn id(&self) -> u64;
 
-  /// Sends `data` bytes on the stream.
-  fn send(&mut self, data: &[u8]) -> impl Future<Output = RpcResult<()>>;
-
-  /// Marks the send half finished (`FIN`).
-  fn finish(&mut self) -> impl Future<Output = RpcResult<()>>;
-
-  /// Sends `data` followed by `FIN`.
-  fn send_and_finish(&mut self, data: &[u8]) -> impl Future<Output = RpcResult<()>>;
-
-  /// Sends `head` immediately followed by `body` and optional `FIN` without combining buffers.
+  /// Sends both slices in order. Emit one FIN after both, even when either is empty,
+  /// if and only if `finish` is set.
   fn send_pair(
     &mut self,
     head: &[u8],
     body: &[u8],
     finish: bool,
-  ) -> impl Future<Output = RpcResult<()>> {
-    async move {
-      if !head.is_empty() {
-        self.send(head).await?;
-      }
-      if finish {
-        self.send_and_finish(body).await
-      } else {
-        if !body.is_empty() {
-          self.send(body).await?;
-        }
-        Ok(())
-      }
-    }
-  }
+  ) -> impl Future<Output = RpcResult<()>>;
 
-  /// Reads up to `max_len` bytes, returning empty `Vec` on clean EOF.
-  fn recv_chunk(&mut self, max_len: usize) -> impl Future<Output = RpcResult<Vec<u8>>>;
-
-  /// Reads up to `dst.len()` contiguous bytes into `dst`, returning `0` on clean EOF.
-  fn recv_chunk_into(&mut self, dst: &mut [u8]) -> impl Future<Output = RpcResult<usize>> {
-    async move {
-      if dst.is_empty() {
-        return Ok(0);
-      }
-      let chunk = self.recv_chunk(dst.len()).await?;
-      let n = chunk.len().min(dst.len());
-      dst[..n].copy_from_slice(&chunk[..n]);
-      Ok(n)
-    }
-  }
+  /// Reads directly into `dst`, returning zero for an empty destination or clean EOF.
+  fn recv_chunk_into(&mut self, dst: &mut [u8]) -> impl Future<Output = RpcResult<usize>>;
 
   /// Reads exactly `len` bytes unless the stream terminates early.
   fn recv_exact(&mut self, len: usize) -> impl Future<Output = RpcResult<Vec<u8>>>;
@@ -108,28 +73,8 @@ impl<D: UdpDriver + 'static> RpcStream for PlainStream<D> {
     PlainStream::id(self)
   }
 
-  async fn send(&mut self, data: &[u8]) -> RpcResult<()> {
-    PlainStream::send(self, data).await.map_err(map_quic_err)
-  }
-
-  async fn finish(&mut self) -> RpcResult<()> {
-    PlainStream::finish(self).await.map_err(map_quic_err)
-  }
-
-  async fn send_and_finish(&mut self, data: &[u8]) -> RpcResult<()> {
-    PlainStream::send_and_finish(self, data)
-      .await
-      .map_err(map_quic_err)
-  }
-
   async fn send_pair(&mut self, head: &[u8], body: &[u8], finish: bool) -> RpcResult<()> {
     PlainStream::send_pair(self, head, body, finish)
-      .await
-      .map_err(map_quic_err)
-  }
-
-  async fn recv_chunk(&mut self, max_len: usize) -> RpcResult<Vec<u8>> {
-    PlainStream::recv_chunk(self, max_len)
       .await
       .map_err(map_quic_err)
   }
@@ -143,13 +88,10 @@ impl<D: UdpDriver + 'static> RpcStream for PlainStream<D> {
   async fn recv_exact(&mut self, len: usize) -> RpcResult<Vec<u8>> {
     PlainStream::recv_exact(self, len)
       .await
-      .map_err(map_quic_err)
-  }
-
-  async fn recv_exact_into(&mut self, dst: &mut [u8]) -> RpcResult<()> {
-    PlainStream::recv_exact_into(self, dst)
-      .await
-      .map_err(map_quic_err)
+      .map_err(|err| match err {
+        QuicErr::Short => RpcErr::Closed,
+        other => map_quic_err(other),
+      })
   }
 }
 

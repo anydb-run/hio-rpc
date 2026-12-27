@@ -19,7 +19,7 @@ use hio_mac::MacDriver as PlatDriver;
 use hio_net::NetCore;
 use hio_quic_plain::{DcidRoute, PlainCfg, PlainEndpoint, PlainMode, PlainStream};
 use hio_rpc::{
-  CallCtx, ERR_DEADLINE_EXCEEDED, ERR_OVERLOADED, FRAME_VER, MsgKind, RpcClient, RpcFrame,
+  CallCtx, ERR_DEADLINE_EXCEEDED, ERR_OVERLOADED, FRAME_VER, MsgKind, RpcClient, RpcErr, RpcFrame,
   RpcHandler, RpcResult, RpcServer, RpcStream, ServerLimits, read_frame, read_rpc_frame,
   read_rpc_frame_head, write_frame, write_rpc_frame,
 };
@@ -281,7 +281,8 @@ struct CountingStream {
   send_pair_calls: usize,
   send_pair_head_len: usize,
   send_pair_body_len: usize,
-  recv_chunk_alloc_calls: usize,
+  fin_count: usize,
+  max_chunk: usize,
   recv_exact_alloc_calls: usize,
   recv_into_calls: usize,
 }
@@ -293,7 +294,8 @@ impl CountingStream {
       send_pair_calls: 0,
       send_pair_head_len: 0,
       send_pair_body_len: 0,
-      recv_chunk_alloc_calls: 0,
+      fin_count: 0,
+      max_chunk: usize::MAX,
       recv_exact_alloc_calls: 0,
       recv_into_calls: 0,
     }
@@ -305,22 +307,9 @@ impl RpcStream for CountingStream {
     1
   }
 
-  async fn send(&mut self, data: &[u8]) -> RpcResult<()> {
-    self.buf.extend(data);
-    Ok(())
-  }
-
-  async fn finish(&mut self) -> RpcResult<()> {
-    Ok(())
-  }
-
-  async fn send_and_finish(&mut self, data: &[u8]) -> RpcResult<()> {
-    self.buf.extend(data);
-    Ok(())
-  }
-
-  async fn send_pair(&mut self, head: &[u8], body: &[u8], _finish: bool) -> RpcResult<()> {
+  async fn send_pair(&mut self, head: &[u8], body: &[u8], finish: bool) -> RpcResult<()> {
     self.send_pair_calls += 1;
+    self.fin_count += usize::from(finish);
     self.send_pair_head_len = head.len();
     self.send_pair_body_len = body.len();
     self.buf.extend(head);
@@ -328,15 +317,9 @@ impl RpcStream for CountingStream {
     Ok(())
   }
 
-  async fn recv_chunk(&mut self, max_len: usize) -> RpcResult<Vec<u8>> {
-    self.recv_chunk_alloc_calls += 1;
-    let take = self.buf.len().min(max_len);
-    Ok(self.buf.drain(..take).collect())
-  }
-
   async fn recv_chunk_into(&mut self, dst: &mut [u8]) -> RpcResult<usize> {
     self.recv_into_calls += 1;
-    let take = self.buf.len().min(dst.len());
+    let take = self.buf.len().min(dst.len()).min(self.max_chunk);
     for (slot, byte) in dst[..take].iter_mut().zip(self.buf.drain(..take)) {
       *slot = byte;
     }
@@ -345,19 +328,78 @@ impl RpcStream for CountingStream {
 
   async fn recv_exact(&mut self, len: usize) -> RpcResult<Vec<u8>> {
     self.recv_exact_alloc_calls += 1;
-    assert!(self.buf.len() >= len);
+    if self.buf.len() < len {
+      return Err(RpcErr::Closed);
+    }
     Ok(self.buf.drain(..len).collect())
   }
+}
 
-  async fn recv_exact_into(&mut self, dst: &mut [u8]) -> RpcResult<()> {
-    self.recv_into_calls += 1;
-    let len = dst.len();
-    assert!(self.buf.len() >= len);
-    for (slot, byte) in dst.iter_mut().zip(self.buf.drain(..len)) {
-      *slot = byte;
-    }
-    Ok(())
-  }
+#[test]
+fn truncated_header_and_body_match_on_plain_and_mock_streams() {
+  run(async {
+    timeout(Duration::from_secs(5), async {
+      let endpoint = |id| {
+        PlainEndpoint::bind(
+          current_net_core(),
+          loopback(),
+          PlainCfg::new(DcidRoute::new(0, id)).with_mode(PlainMode::Crc32c),
+        )
+        .unwrap()
+      };
+      let server = endpoint(0);
+      let client = endpoint(1);
+      let sender = client.connect(server.local_addr().unwrap()).await.unwrap();
+      let receiver = server.accept().await.unwrap();
+      let header = encode_header_only(MsgKind::UnaryReq, SVC, M_ECHO, 2, None);
+      for (head, body) in [(&header[..1], &[][..]), (&header[..], &[7][..])] {
+        let mut mock = CountingStream::new();
+        mock.send_pair(head, body, true).await.unwrap();
+        assert!(matches!(
+          read_rpc_frame(&mut mock).await,
+          Err(RpcErr::Closed)
+        ));
+        let mut tx = sender.open_bidi().unwrap();
+        RpcStream::send_pair(&mut tx, head, body, true)
+          .await
+          .unwrap();
+        let mut rx = receiver.accept_bidi().await.unwrap();
+        let result = read_rpc_frame(&mut rx).await;
+        assert!(matches!(result, Err(RpcErr::Closed)), "{result:?}");
+      }
+    })
+    .await
+    .expect("loopback frame timeout");
+  });
+}
+
+#[test]
+fn fragmented_frame_distinguishes_eof_from_truncation() {
+  run(async {
+    let mut stream = CountingStream::new();
+    stream.max_chunk = 2;
+    let frame =
+      RpcFrame::new(MsgKind::StreamItem, 7, 11, b"body".to_vec()).with_timeout_ms(Some(10));
+    write_rpc_frame(&mut stream, &frame, false).await.unwrap();
+    assert_eq!(stream.fin_count, 0);
+    let end = RpcFrame::new(MsgKind::RespOk, 7, 11, Vec::new());
+    write_rpc_frame(&mut stream, &end, true).await.unwrap();
+    assert_eq!(stream.fin_count, 1);
+    assert_eq!(stream.send_pair_calls, 2);
+    assert_eq!(read_rpc_frame(&mut stream).await.unwrap(), Some(frame));
+    assert_eq!(read_rpc_frame(&mut stream).await.unwrap(), Some(end));
+    assert_eq!(read_rpc_frame(&mut stream).await.unwrap(), None);
+    assert_eq!(stream.recv_exact_alloc_calls, 1);
+
+    let mut short = CountingStream::new();
+    short.send_pair(&[], &[FRAME_VER], true).await.unwrap();
+    assert!(matches!(
+      read_rpc_frame(&mut short).await,
+      Err(RpcErr::Closed)
+    ));
+    assert_eq!(short.recv_exact_alloc_calls, 0);
+    assert_eq!(short.fin_count, 1);
+  });
 }
 
 #[test]
@@ -376,7 +418,7 @@ fn rl2_05_frame_write_and_head_decode_use_zero_alloc_paths() {
 
     let decoded = read_rpc_frame(&mut s).await.unwrap().unwrap();
     assert_eq!(decoded, frame);
-    assert_eq!(s.recv_chunk_alloc_calls, 0);
+    assert_eq!(s.fin_count, 1);
     assert_eq!(s.recv_exact_alloc_calls, 0);
     // Single byte probe + 16B fixed head + 24B optional slots = 3 non-allocating calls.
     assert_eq!(s.recv_into_calls, 3);
@@ -393,7 +435,7 @@ fn rl2_05_frame_write_and_head_decode_use_zero_alloc_paths() {
     let head = read_rpc_frame_head(&mut s2, 4096).await.unwrap().unwrap();
     assert_eq!(head.payload_len, 4096);
     assert_eq!(head.timeout_ms, Some(100));
-    assert_eq!(s2.recv_chunk_alloc_calls, 0);
+    assert_eq!(s2.fin_count, 0);
     assert_eq!(s2.recv_exact_alloc_calls, 0);
   });
 }

@@ -672,19 +672,14 @@ impl RpcStream for FaultRpcStream {
     1
   }
 
-  async fn send(&mut self, _data: &[u8]) -> RpcResult<()> {
+  async fn send_pair(&mut self, _head: &[u8], _body: &[u8], _finish: bool) -> RpcResult<()> {
     Ok(())
   }
 
-  async fn finish(&mut self) -> RpcResult<()> {
-    Ok(())
-  }
-
-  async fn send_and_finish(&mut self, _data: &[u8]) -> RpcResult<()> {
-    Ok(())
-  }
-
-  async fn recv_chunk(&mut self, _max_len: usize) -> RpcResult<Vec<u8>> {
+  async fn recv_chunk_into(&mut self, dst: &mut [u8]) -> RpcResult<usize> {
+    if dst.is_empty() {
+      return Ok(0);
+    }
     self.calls.set(self.calls.get() + 1);
     if !self.delay.is_zero() {
       sleep(self.delay).await;
