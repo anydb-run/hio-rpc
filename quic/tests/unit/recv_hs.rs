@@ -1,7 +1,10 @@
-use std::{net::SocketAddr, time::Instant};
+use std::{
+  net::SocketAddr,
+  time::{Duration, Instant},
+};
 
 use hio_quic::{
-  conn::{Conn, PATH_REPLY_MAX, send::BURST},
+  conn::{Conn, PATH_CHALLENGE_TIMEOUT, PATH_REPLY_MAX, send::BURST},
   frame::Frame,
   packet::{self, PacketKind, SPACE_DATA, SPACE_HANDSHAKE, SPACE_INITIAL},
   recovery::SentPacket,
@@ -87,6 +90,32 @@ fn path_validation_replays_the_flight_and_clears_probes() {
   assert_eq!(conn.recovery.inflight_byte, 0);
   assert_eq!(conn.retry_li[SPACE_DATA].pop_front(), Some(frame));
   assert!(conn.retry_li[SPACE_DATA].is_empty());
+}
+
+#[test]
+fn pending_path_challenge_clears_on_timeout() {
+  let now = Instant::now();
+  let mut conn = established();
+  conn.path.challenge = Some((addr(), [5; 8], now));
+  let deadline = now + PATH_CHALLENGE_TIMEOUT;
+  assert_eq!(conn.next_deadline(now), Some(deadline));
+
+  conn.on_timeout(deadline - Duration::from_millis(1));
+  assert!(
+    conn.path.challenge.is_some(),
+    "an unexpired challenge stays pending"
+  );
+  assert_eq!(conn.next_deadline(now), Some(deadline));
+
+  conn.on_timeout(deadline);
+  assert!(
+    conn.path.challenge.is_none(),
+    "an unanswered challenge is abandoned at its timeout"
+  );
+  assert!(
+    conn.next_deadline(deadline).is_none(),
+    "the abandoned challenge arms no further deadline"
+  );
 }
 
 #[test]

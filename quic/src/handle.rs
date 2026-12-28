@@ -6,8 +6,6 @@
 //! generation. Waiting is a condition check followed by a park on that
 //! generation, so no lock, atomic or channel sits on the path.
 
-#[cfg(any(test, feature = "test-support"))]
-use std::array::from_fn;
 use std::{cell::RefCell, net::SocketAddr, rc::Rc, time::Instant};
 
 use hio_quic_core::recovery::PathTelemetry;
@@ -17,8 +15,6 @@ use crate::{
   endpoint::{ConnNotify, Inner},
   error::{Error, Result},
 };
-#[cfg(any(test, feature = "test-support"))]
-use crate::{frame::Frame, packet::SPACE_CNT};
 
 /// One accepted or dialled QUIC connection.
 #[derive(Clone)]
@@ -35,13 +31,6 @@ impl QuicConn {
   /// Wraps an endpoint state, connection id and its notification state.
   pub(crate) fn new(inner: Rc<RefCell<Inner>>, id: u64, notify: ConnNotify) -> Self {
     Self { inner, id, notify }
-  }
-
-  /// Current notification generation of this connection, for wake-up tests.
-  #[cfg(any(test, feature = "test-support"))]
-  #[doc(hidden)]
-  pub fn notify_generation(&self) -> u64 {
-    self.notify.generation()
   }
 
   /// Parks until the endpoint changes state.
@@ -112,17 +101,6 @@ impl QuicConn {
     self.read(|conn| conn.recovery.telemetry())
   }
 
-  /// Encodes one frame into a protected 1-RTT datagram without queueing it.
-  ///
-  /// This is a test and diagnostics hook; normal sends go through the endpoint
-  /// loop.
-  #[cfg(any(test, feature = "test-support"))]
-  #[doc(hidden)]
-  pub fn encode_test_frame(&self, frame: Frame) -> Result<Vec<u8>> {
-    let now = Instant::now();
-    self.with(|conn| conn.encode_test_frame(now, frame))
-  }
-
   /// Starts a local 1-RTT key update; used by tests and diagnostics.
   #[cfg(any(test, feature = "test-support"))]
   #[doc(hidden)]
@@ -130,29 +108,6 @@ impl QuicConn {
     self.with(Conn::update_key_phase)?;
     self.wake();
     Ok(())
-  }
-
-  /// Current 1-RTT Key Phase, or `None` before the keys are installed.
-  #[cfg(any(test, feature = "test-support"))]
-  #[doc(hidden)]
-  pub fn key_phase(&self) -> Option<bool> {
-    self
-      .read(|conn| conn.key_data().map(|key_set| key_set.phase))
-      .flatten()
-  }
-
-  /// Which packet spaces currently hold keys, for diagnostics and tests.
-  #[cfg(any(test, feature = "test-support"))]
-  #[doc(hidden)]
-  pub fn key_space(&self) -> Option<[bool; SPACE_CNT]> {
-    self.read(|conn| from_fn(|idx| conn.key_li[idx].is_some()))
-  }
-
-  /// Challenge token of the pending path validation.
-  #[cfg(any(test, feature = "test-support"))]
-  #[doc(hidden)]
-  pub fn challenge_token(&self) -> Option<[u8; 8]> {
-    self.read(Conn::challenge_token).flatten()
   }
 
   /// Stateless reset token the peer bound to its current connection ID.

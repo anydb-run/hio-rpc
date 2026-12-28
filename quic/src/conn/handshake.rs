@@ -182,7 +182,7 @@ impl Conn {
   /// is in flight, which is stricter and keeps packet-number accounting simple.
   #[cfg(any(test, feature = "test-support"))]
   pub(crate) fn update_key_phase(&mut self) -> Result<()> {
-    if self.key_data().is_none() {
+    if self.key_li[SPACE_DATA].is_none() {
       return Err(Error::NoKey);
     }
     if !self.recovery.space[SPACE_DATA].sent.is_empty() {
@@ -191,12 +191,5 @@ impl Conn {
     let next = self.next_key_set()?;
     self.install_next_key(next);
     Ok(())
-  }
-
-  /// 1-RTT key set, when the handshake installed one.
-  #[cfg(any(test, feature = "test-support"))]
-  #[inline]
-  pub(crate) fn key_data(&self) -> Option<&PacketKeySet> {
-    self.key_li[SPACE_DATA].as_ref()
   }
 }

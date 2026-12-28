@@ -110,7 +110,6 @@ required-features = ["test-support"]
 
 [[test]]
 name = "e2e"
-path = "tests/e2e.rs"
 required-features = ["test-support"]
 
 [[test]]

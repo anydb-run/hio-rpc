@@ -16,7 +16,7 @@ use hio_quic::varint;
 use hio_quic::{
   ClientCfg, EndpointCfg, ServerCfg,
   conn::{Conn, State},
-  crypto::{VERSION_1, provider},
+  crypto::{Side, VERSION_1, initial_key_set, provider},
   dcid::DCID_LEN,
   endpoint::{
     flush::{POOL_CAP, drop_pending, is_message_too_long, is_transient_send_err, recycle_buf},
@@ -24,7 +24,8 @@ use hio_quic::{
     wake::{ConnEntry, ConnWake, DcidKey},
   },
   error::{Error, code},
-  packet,
+  frame::Frame,
+  packet::{self, EncodeCfg, PacketKind, SPACE_DATA},
   transport::MIN_MAX_UDP,
 };
 use hio_trait::{ErrorKind, IoError};
@@ -218,7 +219,6 @@ fn accepted_connection_is_queued_once() {
     "a delivered connection must not return to the queue"
   );
   assert!(state.accept_pop().is_none());
-  assert_eq!(state.accept_cnt, 0);
 }
 
 #[test]
@@ -236,9 +236,62 @@ fn closed_queued_connection_is_skipped() {
   state.accept_push(1);
 
   assert_eq!(state.accept_pop().map(|(id, _)| id), Some(1));
-  assert_eq!(state.accept_cnt, 0);
   assert!(!state.conn.get(&0).expect("entry").conn.accept_queued);
   assert!(state.accept_pop().is_none());
+}
+
+#[test]
+fn datagram_on_one_connection_does_not_wake_idle_peer() {
+  let inner = Inner::new(EndpointCfg::default(), None, None).expect("endpoint state");
+  let mut state = inner.borrow_mut();
+  let now = Instant::now();
+  let from: SocketAddr = "127.0.0.1:4433".parse().expect("loopback address");
+
+  let mut busy = established_entry();
+  busy.conn.state = State::Established;
+  let cid = busy.conn.local_cid.clone();
+  busy.conn.key_li[SPACE_DATA] = Some(initial_key_set(&cid, Side::Client).expect("receive keys"));
+  state.cid.insert(DcidKey::new(&cid).expect("cid key"), 1);
+  state.conn.insert(1, busy);
+  state.conn.insert(2, established_entry());
+
+  let sender_keys = initial_key_set(&cid, Side::Server).expect("send keys");
+  let mut payload = Vec::new();
+  Frame::Ping.encode(&mut payload);
+  let cfg = EncodeCfg {
+    kind: PacketKind::Short,
+    dcid: &cid,
+    scid: &[],
+    token: &[],
+    pn: 0,
+    pn_len: 2,
+    pad_to: 0,
+  };
+  let mut datagram = Vec::new();
+  packet::encode(&sender_keys, &cfg, &payload, &mut datagram).expect("encode ping");
+
+  let busy_gen = state
+    .conn
+    .get(&1)
+    .expect("busy connection")
+    .notify
+    .generation();
+  let idle = Rc::clone(&state.conn.get(&2).expect("idle connection").notify);
+  let idle_gen = idle.generation();
+
+  state.on_datagram(now, &datagram, from);
+
+  assert_ne!(
+    state
+      .conn
+      .get(&1)
+      .expect("busy connection")
+      .notify
+      .generation(),
+    busy_gen,
+    "the connection that received a datagram must wake its waiters"
+  );
+  assert_eq!(idle.generation(), idle_gen, "an idle peer must not wake");
 }
 
 /// A connection at the path floor that coexists with a larger negotiating one.

@@ -496,44 +496,6 @@ impl Conn {
     }
   }
 
-  /// Encodes one frame into a protected 1-RTT datagram without queueing it.
-  ///
-  /// Used by tests to drive path validation; the packet number and recovery
-  /// entry are recorded like a normal send.
-  #[cfg(any(test, feature = "test-support"))]
-  pub(crate) fn encode_test_frame(&mut self, now: Instant, frame: Frame) -> Result<Vec<u8>, Error> {
-    let Some(key_set) = self.key_li[SPACE_DATA].as_ref() else {
-      return Err(Error::NoKey);
-    };
-    let pn = self.next_pn[SPACE_DATA];
-    let pn_len = packet::pn_len(pn, self.recovery.space[SPACE_DATA].largest_acked);
-    let cfg = EncodeCfg {
-      kind: PacketKind::Short,
-      dcid: &self.peer_cid,
-      scid: &[],
-      token: &[],
-      pn,
-      pn_len,
-      pad_to: 0,
-    };
-    let mut payload = Vec::new();
-    frame.encode(&mut payload);
-    let mut datagram = Vec::with_capacity(128);
-    packet::encode(key_set, &cfg, &payload, &mut datagram)?;
-    self.next_pn[SPACE_DATA] += 1;
-    self.record_sent(
-      now,
-      SentMeta {
-        space: SPACE_DATA,
-        pn,
-        size: datagram.len() as u64,
-        ack_eliciting: frame.ack_eliciting(),
-      },
-      vec![frame],
-    );
-    Ok(datagram)
-  }
-
   /// Records the sent packet for loss detection and congestion accounting.
   fn record_sent(&mut self, now: Instant, meta: SentMeta, frame_li: Vec<Frame>) {
     // A packet that neither elicits an acknowledgement nor carries replayable

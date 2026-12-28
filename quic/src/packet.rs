@@ -1,16 +1,16 @@
 //! TLS 1.3 packet protection adapter over `hio_quic_core::packet`.
 
-use hio_quic_core::{
-  error::{Error as CoreError, Result as CoreResult},
-  packet as core_pkt,
-  protect::{HeaderProtect, PacketOpen, PacketSeal},
-};
-#[cfg(any(test, feature = "test-support"))]
-pub use hio_quic_core::packet::{KEY_PHASE_BIT, MIN_PAYLOAD, SAMPLE_LEN, decode_pn};
 pub use hio_quic_core::packet::{
   EncodeCfg, MAX_CID_LEN, MIN_INITIAL_DATAGRAM, PacketKind, PacketMeta, SPACE_CNT, SPACE_DATA,
   SPACE_HANDSHAKE, SPACE_INITIAL, encode_version_negotiation, header_len, key_phase, parse,
   payload_off, pn_len,
+};
+#[cfg(any(test, feature = "test-support"))]
+pub use hio_quic_core::packet::{KEY_PHASE_BIT, MIN_PAYLOAD, SAMPLE_LEN, decode_pn};
+use hio_quic_core::{
+  error::{Error as CoreError, Result as CoreResult},
+  packet as core_pkt,
+  protect::{HeaderProtect, PacketOpen, PacketSeal},
 };
 use rustls::quic::{HeaderProtectionKey, PacketKey};
 
@@ -117,5 +117,11 @@ pub fn encode(
 /// Builds a Retry packet with the integrity tag of RFC 9001 §5.8.
 #[cfg(any(test, feature = "test-support"))]
 pub fn encode_retry(dcid: &[u8], scid: &[u8], orig_dcid: &[u8], token: &[u8], out: &mut Vec<u8>) {
-  core_pkt::encode_retry_with(dcid, scid, token, |prefix| retry_tag(orig_dcid, prefix), out);
+  core_pkt::encode_retry_with(
+    dcid,
+    scid,
+    token,
+    |prefix| retry_tag(orig_dcid, prefix),
+    out,
+  );
 }

@@ -169,6 +169,12 @@ impl Conn {
     );
     self.scratch = scratch;
     let ack_eliciting = handled?;
+    // RFC 9000 §9.3: a packet from an address other than the primary one puts
+    // that address under validation; the old path stays primary until the
+    // challenge is answered.
+    if self.established && space == SPACE_DATA && from != self.peer_addr {
+      self.start_path_challenge(from, now)?;
+    }
     if ack_eliciting {
       self.record_ack_eliciting_pn(now, space, pn, new_largest);
     }

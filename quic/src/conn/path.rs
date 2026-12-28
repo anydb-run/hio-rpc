@@ -51,12 +51,6 @@ impl Conn {
     true
   }
 
-  /// Challenge token of the pending path validation.
-  #[cfg(any(test, feature = "test-support"))]
-  pub fn challenge_token(&self) -> Option<[u8; 8]> {
-    self.path.challenge.as_ref().map(|(_, token, _)| *token)
-  }
-
   /// Queues a path-validation frame unless the reply queue already holds
   /// [`PATH_REPLY_MAX`] entries.
   ///

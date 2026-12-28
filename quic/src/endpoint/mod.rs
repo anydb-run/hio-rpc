@@ -66,88 +66,11 @@ impl<D: UdpDriver> Endpoint<D> {
     Ok(self.sock.local_addr()?)
   }
 
-  /// Stateless reset token this endpoint would attach to `dcid`.
+  /// Number of pending entries in the endpoint timer heap, for test bounds.
   #[cfg(any(test, feature = "test-support"))]
   #[doc(hidden)]
-  pub fn reset_token(&self, dcid: &[u8]) -> [u8; 16] {
-    self.inner.borrow().reset_key.token(dcid)
-  }
-
-  /// Human-readable snapshot of every connection, for tests and debugging.
-  #[cfg(any(test, feature = "test-support"))]
-  #[doc(hidden)]
-  pub fn debug_li(&self) -> Vec<String> {
-    let state = self.inner.borrow();
-    let mut line_li: Vec<String> = vec![format!(
-      "reset_hit={} accept={} ready={} timers={} notes={:?}",
-      state.reset_hit,
-      state.accept_cnt,
-      state.ready.len(),
-      state.timers.len(),
-      state.note_li
-    )];
-    line_li.extend(state.conn.iter().map(|(id, entry)| {
-      let conn = &entry.conn;
-      let now = Instant::now();
-      let ndl = conn
-        .next_deadline(now)
-        .map(|deadline| deadline.saturating_duration_since(now));
-      let sent_li: Vec<usize> = conn.recovery.space.iter().map(|s| s.sent.len()).collect();
-      let recv_li: Vec<usize> = conn.recv_pn.iter().map(|s| s.len()).collect();
-      let stream_li: Vec<String> = conn
-        .stream
-        .iter()
-        .map(|(sid, st)| {
-          let send = st.send.as_ref().map(|s| {
-            format!(
-              "s(p={},so={},md={},fin={:?})",
-              s.pending(),
-              s.sent_off,
-              s.max_data,
-              s.fin_off
-            )
-          });
-          let recv = st
-            .recv
-            .as_ref()
-            .map(|r| format!("r(ro={},fin={:?})", r.asm.read_off, r.asm.final_size));
-          format!("{sid}:{send:?}/{recv:?}")
-        })
-        .collect();
-      format!(
-        "id={id} inready={} max_dgram={} ndl={:?} state={:?} est={} handshaking={} key={:?} high={} crypto_sent={:?} crypto_len={:?} ack={:?} sent={:?} recv={:?} retry={} probe={} ctrl={} sready={} validated={} ack_dl={:?} pto={} inflight={} cwnd={} sdata={}/{} rdata={}/{} stream={:?} close={:?} stat={:?}",
-        entry.ready,
-        conn.max_dgram,
-        ndl,
-        conn.state,
-        conn.established,
-        conn.tls.is_handshaking(),
-        conn.key_li.iter().map(|k| k.is_some()).collect::<Vec<_>>(),
-        conn.highest_space,
-        conn.crypto_sent,
-        conn.crypto_send.iter().map(|c| c.len()).collect::<Vec<_>>(),
-        conn.ack_pending,
-        sent_li,
-        recv_li,
-        conn.retry_li.iter().map(VecDeque::len).sum::<usize>(),
-        conn.probe_li.iter().map(VecDeque::len).sum::<usize>(),
-        conn.ctrl_li.len(),
-        conn.send_ready.len(),
-        conn.stat.validated,
-        conn.ack_deadline,
-        conn.recovery.pto_count,
-        conn.recovery.inflight_byte,
-        conn.recovery.cwnd(),
-        conn.send_data,
-        conn.send_max_data,
-        conn.recv_read,
-        conn.recv_max_data,
-        stream_li,
-        conn.close_cause(),
-        conn.stat,
-      )
-    }));
-    line_li
+  pub fn timer_len(&self) -> usize {
+    self.inner.borrow().timers.len()
   }
 
   /// Runs the event loop until `shutdown` drains the endpoint.

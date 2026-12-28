@@ -122,10 +122,6 @@ impl Inner {
     {
       entry.conn.on_stateless_reset(now);
       entry.notify.bump();
-      #[cfg(any(test, feature = "test-support"))]
-      {
-        self.reset_hit += 1;
-      }
       self.schedule(id, now);
       return;
     }

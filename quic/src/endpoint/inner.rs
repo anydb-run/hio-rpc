@@ -47,9 +47,6 @@ pub struct Inner {
   accept_head: u64,
   /// Last connection waiting for the application to accept it, or [`NO_ID`].
   accept_tail: u64,
-  /// Number of connections currently in the accept queue.
-  #[cfg(any(test, feature = "test-support"))]
-  pub accept_cnt: usize,
   /// Connections that may have packets to emit, in arrival order.
   pub ready: VecDeque<u64>,
   /// Per-connection deadlines, `(deadline, timer_seq, id)`.
@@ -76,12 +73,6 @@ pub struct Inner {
   pub accept_new: bool,
   /// Deadline at which open connections are forced closed.
   pub drain_deadline: Option<Instant>,
-  /// Stateless resets this endpoint recognised, for diagnostics.
-  #[cfg(any(test, feature = "test-support"))]
-  pub reset_hit: u64,
-  /// Close causes of recently removed connections, for diagnostics.
-  #[cfg(any(test, feature = "test-support"))]
-  pub note_li: VecDeque<String>,
   /// Close causes retained for handles whose connection was already reclaimed.
   pub closed_note: HashMap<u64, (bool, u64, String)>,
   /// Close-cause ids in insertion order, so the oldest is evicted first.
@@ -110,8 +101,6 @@ impl Inner {
       next_id: 0,
       accept_head: NO_ID,
       accept_tail: NO_ID,
-      #[cfg(any(test, feature = "test-support"))]
-      accept_cnt: 0,
       ready: VecDeque::new(),
       timers: BinaryHeap::new(),
       notify: Rc::new(ConnWake::default()),
@@ -125,10 +114,6 @@ impl Inner {
       draining: false,
       accept_new: true,
       drain_deadline: None,
-      #[cfg(any(test, feature = "test-support"))]
-      reset_hit: 0,
-      #[cfg(any(test, feature = "test-support"))]
-      note_li: VecDeque::new(),
       closed_note: HashMap::new(),
       closed_order: VecDeque::new(),
     })))
@@ -234,10 +219,6 @@ impl Inner {
       tail.accept_next = id;
     }
     self.accept_tail = id;
-    #[cfg(any(test, feature = "test-support"))]
-    {
-      self.accept_cnt += 1;
-    }
   }
 
   /// Removes the accept-queue node between `prev` and `next`.
@@ -251,10 +232,6 @@ impl Inner {
       self.accept_tail = prev;
     } else if let Some(entry) = self.conn.get_mut(&next) {
       entry.accept_prev = prev;
-    }
-    #[cfg(any(test, feature = "test-support"))]
-    {
-      self.accept_cnt -= 1;
     }
   }
 
@@ -286,10 +263,6 @@ impl Inner {
         entry.accept_prev = NO_ID;
       }
       self.accept_head = next;
-      #[cfg(any(test, feature = "test-support"))]
-      {
-        self.accept_cnt -= 1;
-      }
       return Some((id, notify));
     }
   }
@@ -337,13 +310,6 @@ impl Inner {
           entry.reset_tok,
         );
         let cause = entry.conn.close_cause();
-        #[cfg(any(test, feature = "test-support"))]
-        {
-          if self.note_li.len() >= 32 {
-            self.note_li.pop_front();
-          }
-          self.note_li.push_back(format!("id={id} close={cause:?}"));
-        }
         if let Some(cause) = cause {
           self.note_closed(id, cause);
         }
