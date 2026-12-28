@@ -447,8 +447,8 @@ impl<D: UdpDriver + 'static> Drop for ConnectGuard<'_, D> {
 /// Per-core `!Send` plaintext QUIC endpoint.
 pub struct PlainEndpoint<D: UdpDriver> {
   inner: Rc<EndpointInner<D>>,
-  rx_task: Option<JoinHandle<()>>,
-  tx_task: Option<JoinHandle<()>>,
+  rx_task: RefCell<Option<JoinHandle<()>>>,
+  tx_task: RefCell<Option<JoinHandle<()>>>,
 }
 
 impl<D: UdpDriver> Drop for PlainEndpoint<D> {
@@ -456,12 +456,12 @@ impl<D: UdpDriver> Drop for PlainEndpoint<D> {
     self.inner.draining.set(true);
     self.inner.accept_q.borrow_mut().clear();
     self.inner.accept_notify.wake_all();
-    if self.inner.conn_map.borrow().is_empty() {
+    if self.inner.closed.get() || self.inner.conn_map.borrow().is_empty() {
       self.inner.mark_closed();
-      if let Some(rx) = self.rx_task.take() {
+      if let Some(rx) = self.rx_task.borrow_mut().take() {
         rx.abort();
       }
-      if let Some(tx) = self.tx_task.take() {
+      if let Some(tx) = self.tx_task.borrow_mut().take() {
         tx.abort();
       }
       return;
@@ -469,12 +469,12 @@ impl<D: UdpDriver> Drop for PlainEndpoint<D> {
     // Keep driving active/closing connections until they drain or time out so
     // servers returning right after `send_and_finish` still deliver & retransmit.
     self.inner.endpoint_dropped.set(true);
-    if let Some(rx) = self.rx_task.take() {
+    if let Some(rx) = self.rx_task.borrow_mut().take() {
       *self.inner.detached_rx.borrow_mut() = Some(rx);
     }
     self.inner.notify_tx();
     // Dropping `tx_task` detaches it; it aborts `detached_rx` once drained.
-    drop(self.tx_task.take());
+    drop(self.tx_task.borrow_mut().take());
   }
 }
 
@@ -636,8 +636,8 @@ impl<D: UdpDriver + 'static> PlainEndpoint<D> {
 
     Ok(Self {
       inner,
-      rx_task: Some(rx_task),
-      tx_task: Some(tx_task),
+      rx_task: RefCell::new(Some(rx_task)),
+      tx_task: RefCell::new(Some(tx_task)),
     })
   }
 
@@ -667,6 +667,22 @@ impl<D: UdpDriver + 'static> PlainEndpoint<D> {
     }
     self.inner.accept_notify.wake_all();
     self.inner.notify_tx();
+  }
+
+  /// Immediately closes this endpoint, clears active connections, and aborts background tasks.
+  pub fn close_now(&self) {
+    self.inner.draining.set(true);
+    self.inner.mark_closed();
+    self.inner.close_all_conns(Instant::now());
+    if let Some(rx) = self.inner.detached_rx.borrow_mut().take() {
+      rx.abort();
+    }
+    if let Some(rx) = self.rx_task.borrow_mut().take() {
+      rx.abort();
+    }
+    if let Some(tx) = self.tx_task.borrow_mut().take() {
+      tx.abort();
+    }
   }
 
   /// Returns `true` after [`Self::begin_drain`] has been called.

@@ -9,7 +9,7 @@ use std::{
   time::{Duration, Instant},
 };
 
-use hio_exec::{Either, select, sleep, spawn_local, timeout};
+use hio_exec::{Either, select, sleep, spawn_local, timeout, yield_now};
 use hio_quic_core::error::Error as QuicErr;
 use hio_quic_plain::{
   EndpointCaps, EndpointStats, PlainConn, PlainEndpoint, PlainEndpointSet, PlainStream,
@@ -277,6 +277,18 @@ impl<D: UdpDriver + 'static> RpcServer<D> {
   /// Signals graceful hot-restart draining: stops accepting new connections while in-flight RPCs finish.
   pub fn begin_drain(&self) {
     self.endpoint.begin_drain();
+  }
+
+  /// Immediately closes the endpoint and waits for active connection tasks to drop.
+  pub async fn shutdown(&self) {
+    self.endpoint.close_now();
+    for _ in 0..128 {
+      yield_now().await;
+      if self.state.active_conn_tasks.get() == 0 {
+        yield_now().await;
+        break;
+      }
+    }
   }
 
   /// Returns `true` when this server is draining.
