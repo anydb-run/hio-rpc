@@ -213,6 +213,7 @@ impl<D: UdpDriver + 'static> PlainStream<D> {
     };
     let (res, need_tx) = poll_fn(|cx| {
       let mut conn = self.conn.borrow_mut();
+      let peer_draining = !conn.is_server && conn.peer_draining;
       let is_closed = conn.is_closing_or_closed();
       let close_err = if is_closed {
         Some(conn.close_err_or_closed())
@@ -252,6 +253,11 @@ impl<D: UdpDriver + 'static> PlainStream<D> {
           st.recv_reported = true;
           Poll::Ready((Err(Error::StreamReset(code)), false))
         };
+      }
+      if peer_draining && st.send.stop_sending.is_some() {
+        st.recv_waker.clear();
+        guard.armed = false;
+        return Poll::Ready((Err(Error::Draining), false));
       }
       if let Some(err) = close_err {
         st.recv_waker.clear();
@@ -298,6 +304,7 @@ impl<D: UdpDriver + 'static> PlainStream<D> {
     };
     let (res, need_tx) = poll_fn(|cx| {
       let mut conn = self.conn.borrow_mut();
+      let peer_draining = !conn.is_server && conn.peer_draining;
       let is_closed = conn.is_closing_or_closed();
       let close_err = if is_closed {
         Some(conn.close_err_or_closed())
@@ -339,6 +346,11 @@ impl<D: UdpDriver + 'static> PlainStream<D> {
           st.recv_reported = true;
           Poll::Ready((Err(Error::StreamReset(code)), false))
         };
+      }
+      if peer_draining && st.send.stop_sending.is_some() {
+        st.recv_waker.clear();
+        guard.armed = false;
+        return Poll::Ready((Err(Error::Draining), false));
       }
       if let Some(err) = close_err {
         st.recv_waker.clear();

@@ -14,6 +14,7 @@ use hio_linux::LinuxDriver as PlatDriver;
 use hio_mac::MacDriver as PlatDriver;
 use hio_net::NetCore;
 use hio_trait::DriverCfg;
+use hio_udp::UdpSock;
 
 thread_local! {
   static CURRENT_NET: RefCell<Option<NetCore<PlatDriver>>> = const { RefCell::new(None) };
@@ -272,7 +273,7 @@ fn fair_round_robin_and_zero_hanging_after_timeout() {
       .unwrap();
 
     // Timeout against blackhole leaves zero hanging active connections or waiters.
-    let bh = hio_udp::UdpSock::bind(current_net_core(), loopback()).unwrap();
+    let bh = UdpSock::bind(current_net_core(), loopback()).unwrap();
     let bh_addr = bh.local_addr().unwrap();
     assert!(cli.connect(bh_addr).await.is_err());
     assert_eq!(cli.active_conn_cnt(), 0);

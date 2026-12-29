@@ -9,7 +9,10 @@ use super::{
   wake::{ConnEntry, DcidKey, reset_probe},
 };
 use crate::{
-  conn::Conn,
+  conn::{
+    Conn,
+    recv::{InitialAccept, InitialAcceptCtx},
+  },
   crypto::VERSION_1,
   dcid::{DCID_LEN, STATELESS_RESET_MIN, is_long_header},
   packet::{self, PacketKind},
@@ -82,11 +85,28 @@ impl Inner {
         return;
       }
       let mut scratch = self.pool.pop().unwrap_or_default();
-      let Some(conn) =
-        Conn::accept_initial(cfg, &self.reset_key, now, from, (data, &meta), &mut scratch)
-      else {
-        recycle_buf(&mut self.pool, scratch);
-        return;
+      let conn = match Conn::accept_initial(
+        InitialAcceptCtx {
+          cfg,
+          reset_key: &self.reset_key,
+          now,
+          from,
+          data,
+          meta: &meta,
+        },
+        &mut scratch,
+        &mut self.pool,
+      ) {
+        InitialAccept::Open(conn) => *conn,
+        InitialAccept::Close(packets) => {
+          self.out.extend(packets);
+          recycle_buf(&mut self.pool, scratch);
+          return;
+        }
+        InitialAccept::Drop => {
+          recycle_buf(&mut self.pool, scratch);
+          return;
+        }
       };
       let Some(cid) = DcidKey::new(&conn.local_cid) else {
         return;

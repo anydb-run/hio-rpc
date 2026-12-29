@@ -6,7 +6,7 @@ use std::{
   time::Duration,
 };
 
-use hio_exec::{Executor, select, sleep, spawn_local};
+use hio_exec::{Either, Executor, select, sleep, spawn_local};
 #[cfg(target_os = "linux")]
 use hio_linux::LinuxDriver as PlatDriver;
 #[cfg(target_os = "macos")]
@@ -338,16 +338,16 @@ fn fatal_recv_batch_errors_close_endpoint_and_wake_waiters() {
     wake_sock.send_to(b"wake", srv_addr).expect("wake send_to");
 
     let accept_res = match select(srv.accept(), sleep(Duration::from_secs(3))).await {
-      hio_exec::Either::Left(res) => res,
-      hio_exec::Either::Right(()) => panic!("srv.accept hung after consecutive recv errors"),
+      Either::Left(res) => res,
+      Either::Right(()) => panic!("srv.accept hung after consecutive recv errors"),
     };
     assert!(matches!(accept_res, Err(Error::Closed)));
     assert_eq!(drv.injected_cnt(), 10);
 
     // Existing server-side stream must wake with clean EOF without hanging once tx_task drains.
     let recv_res = match select(srv_st.recv_chunk(16), sleep(Duration::from_secs(3))).await {
-      hio_exec::Either::Left(res) => res,
-      hio_exec::Either::Right(()) => {
+      Either::Left(res) => res,
+      Either::Right(()) => {
         panic!("existing server stream hung after rx_task fatal error")
       }
     };

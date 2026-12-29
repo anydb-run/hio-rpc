@@ -18,6 +18,7 @@ use hio_quic_core::{
   error::{Error, Result},
   packet::{self, PacketKind, PacketMeta, SPACE_DATA, decode_pn},
 };
+use hio_sync::Notify;
 use hio_trait::UdpDriver;
 use hio_udp::{BATCH_CAP, UdpRecvBatch, UdpSock};
 use ihash::{HashMap, HashMapExt};
@@ -504,8 +505,8 @@ impl<D: UdpDriver + 'static> PlainEndpoint<D> {
       accept_q: RefCell::new(VecDeque::new()),
       accept_notify: WaitNotify::default(),
       tx_dirty: Cell::new(false),
-      tx_notify: hio_sync::Notify::new(),
-      rx_stop: hio_sync::Notify::new(),
+      tx_notify: Notify::new(),
+      rx_stop: Notify::new(),
     });
 
     let rx_inner = Rc::clone(&inner);

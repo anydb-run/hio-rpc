@@ -582,6 +582,9 @@ impl ConnState {
         emit_reset = Some(st.send.sent_off);
       }
       st.send_waker.wake();
+      if !self.is_server && self.peer_draining {
+        st.recv_waker.wake();
+      }
     }
     if let Some(final_size) = emit_reset {
       self.push_ctrl_dedup(Frame::ResetStream {

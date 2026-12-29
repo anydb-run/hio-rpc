@@ -9,12 +9,18 @@ use hio_quic::{
   packet::{self, PacketKind, SPACE_DATA, SPACE_HANDSHAKE, SPACE_INITIAL},
   recovery::SentPacket,
 };
+#[cfg(not(miri))]
+use hio_quic::{
+  crypto::{Side, initial_key_set},
+  endpoint::inner::Inner,
+  error::code,
+};
 
 use super::conn_helper::{addr, client, established, install_data_key_set};
 #[cfg(not(miri))]
 use super::conn_helper::{
-  drive, forged_initial, retry_of, retry_server_with, server, server_for, server_initial,
-  trusted_client_cfg,
+  drive, forged_initial, retry_of, retry_server_with, server, server_cfg, server_for,
+  server_initial, trusted_client_cfg,
 };
 
 #[test]
@@ -352,4 +358,74 @@ fn retry_followed_by_distinct_server_scid_completes_handshake() {
 #[test]
 fn retry_followed_by_empty_server_scid_completes_handshake() {
   assert_retry_adopts_server_scid(&[]);
+}
+
+#[cfg(not(miri))]
+#[test]
+fn coalesced_post_initial_protocol_error_closes_without_leaking_conn() {
+  let now = Instant::now();
+  let mut client =
+    Conn::new_client(&trusted_client_cfg(), addr(), "localhost", now).expect("client connection");
+  let dcid = client.orig_dcid.clone();
+  let scid = client.local_cid.clone();
+  let client_keys = initial_key_set(&dcid, Side::Client).expect("client initial keys");
+
+  let mut ping_plain = Vec::new();
+  Frame::Ping.encode(&mut ping_plain);
+  let mut bad_plain = Vec::new();
+  Frame::HandshakeDone.encode(&mut bad_plain);
+
+  let mut coalesced = Vec::new();
+  packet::encode(
+    &client_keys,
+    &packet::EncodeCfg {
+      kind: PacketKind::Initial,
+      dcid: &dcid,
+      scid: &scid,
+      token: &[],
+      pn: 0,
+      pn_len: 1,
+      pad_to: packet::MIN_INITIAL_DATAGRAM,
+    },
+    &ping_plain,
+    &mut coalesced,
+  )
+  .expect("encode initial ping");
+  packet::encode(
+    &client_keys,
+    &packet::EncodeCfg {
+      kind: PacketKind::Initial,
+      dcid: &dcid,
+      scid: &scid,
+      token: &[],
+      pn: 1,
+      pn_len: 1,
+      pad_to: 0,
+    },
+    &bad_plain,
+    &mut coalesced,
+  )
+  .expect("encode coalesced protocol violation");
+
+  let cfg = server_cfg();
+  let inner = Inner::new(cfg.cfg.clone(), None, Some(cfg)).expect("server endpoint");
+  let mut state = inner.borrow_mut();
+  state.on_datagram(now, &coalesced, addr());
+
+  assert!(state.conn.is_empty());
+  assert!(state.cid.is_empty());
+  assert!(state.orig_cid.is_empty());
+  assert!(state.ready.is_empty());
+  assert_eq!(state.next_id, 0);
+  assert_eq!(state.out.len(), 1);
+
+  let (to, close_pkt) = state.out.pop_front().expect("connection close reply");
+  assert_eq!(to, addr());
+  client
+    .on_datagram(now, &close_pkt, addr())
+    .expect("client processes CONNECTION_CLOSE");
+  assert!(!client.is_open());
+  let close = client.close_cause().expect("close cause recorded");
+  assert!(!close.0);
+  assert_eq!(close.1, code::PROTOCOL_VIOLATION);
 }

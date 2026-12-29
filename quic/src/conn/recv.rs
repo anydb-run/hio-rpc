@@ -18,6 +18,33 @@ use crate::{
 /// Largest frame payload carried by one datagram.
 pub const PAYLOAD_CAP: usize = 1150;
 
+/// Read-only admission inputs for opening the first Initial datagram.
+pub(crate) struct InitialAcceptCtx<'a> {
+  /// Server endpoint configuration.
+  pub(crate) cfg: &'a ServerCfg,
+  /// Endpoint stateless reset key.
+  pub(crate) reset_key: &'a ResetKey,
+  /// Packet arrival timestamp.
+  pub(crate) now: Instant,
+  /// Remote peer socket address.
+  pub(crate) from: SocketAddr,
+  /// Full inbound UDP datagram bytes.
+  pub(crate) data: &'a [u8],
+  /// Parsed Initial packet header metadata.
+  pub(crate) meta: &'a PacketMeta,
+}
+
+/// Outcome of admitting one initial datagram before registering a connection.
+pub(crate) enum InitialAccept {
+  /// Authenticated Initial (and any coalesced packets) produced an open connection.
+  Open(Box<Conn>),
+  /// An authenticated Initial or coalesced packet violated the protocol; transmit
+  /// `CONNECTION_CLOSE` datagrams without retaining connection table state.
+  Close(Vec<(SocketAddr, Vec<u8>)>),
+  /// Unauthenticated, malformed, or closed initial datagram dropped silently.
+  Drop,
+}
+
 /// Hard ceiling on reassembled CRYPTO bytes in one packet space.
 pub const CRYPTO_RECV_MAX: u64 = 64 * 1024;
 
@@ -115,34 +142,61 @@ impl Conn {
 
   /// Opens the first Initial before allocating TLS or persistent connection state.
   pub(crate) fn accept_initial(
-    cfg: &ServerCfg,
-    reset_key: &ResetKey,
-    now: Instant,
-    from: SocketAddr,
-    (data, meta): (&[u8], &PacketMeta),
+    ctx: InitialAcceptCtx<'_>,
     scratch: &mut Vec<u8>,
-  ) -> Option<Self> {
+    pool: &mut Vec<Vec<u8>>,
+  ) -> InitialAccept {
+    let InitialAcceptCtx {
+      cfg,
+      reset_key,
+      now,
+      from,
+      data,
+      meta,
+    } = ctx;
     let dcid = meta.dcid(data);
-    let initial = initial_key_set(dcid, Side::Server).ok()?;
-    let opened = try_decrypt(
+    let Ok(initial) = initial_key_set(dcid, Side::Server) else {
+      return InitialAccept::Drop;
+    };
+    let Some(opened) = try_decrypt(
       scratch,
       &data[..meta.end],
       meta,
       initial.remote_hp.as_ref(),
       initial.remote_pkt.as_ref(),
       None,
-    )?;
-    let mut conn =
-      Self::new_server(cfg, (dcid, meta.scid(data)), from, reset_key, now, initial).ok()?;
+    ) else {
+      return InitialAccept::Drop;
+    };
+    let Ok(mut conn) =
+      Self::new_server(cfg, (dcid, meta.scid(data)), from, reset_key, now, initial)
+    else {
+      return InitialAccept::Drop;
+    };
     conn.stat.recv_byte = meta.end as u64;
     conn.anti.recv = meta.end as u64;
     conn.scratch = mem::take(scratch);
-    conn
+    let res = conn
       .on_opened(now, from, SPACE_INITIAL, meta, opened)
-      .ok()?;
-    // Coalesced packets see the keys installed while processing the Initial.
-    conn.on_datagram(now, &data[meta.end..], from).ok()?;
-    conn.is_open().then_some(conn)
+      .and_then(|()| conn.on_datagram(now, &data[meta.end..], from));
+    match res {
+      Ok(()) if conn.is_open() => InitialAccept::Open(Box::new(conn)),
+      Ok(()) => {
+        *scratch = mem::take(&mut conn.scratch);
+        InitialAccept::Drop
+      }
+      Err(err) => {
+        conn.abort(&err, now);
+        let mut close_out = Vec::new();
+        let _ = conn.poll_transmit(now, &mut close_out, pool);
+        *scratch = mem::take(&mut conn.scratch);
+        if close_out.is_empty() {
+          InitialAccept::Drop
+        } else {
+          InitialAccept::Close(close_out)
+        }
+      }
+    }
   }
 
   /// Dispatches one authenticated packet from the receive scratch buffer.

@@ -104,6 +104,8 @@ pub struct ServerMetrics {
   pub rejected_overloaded: u64,
   /// Requests canceled mid-flight by peer cancel frames.
   pub canceled_mid_flight: u64,
+  /// Requests whose application handler returned an error.
+  pub handler_errors: u64,
 }
 
 struct ServerState {
@@ -118,6 +120,7 @@ struct ServerState {
   rejected_expired: Cell<u64>,
   rejected_overloaded: Cell<u64>,
   canceled_mid_flight: Cell<u64>,
+  handler_errors: Cell<u64>,
 }
 
 impl ServerState {
@@ -139,6 +142,7 @@ impl ServerState {
       rejected_expired: Cell::new(0),
       rejected_overloaded: Cell::new(0),
       canceled_mid_flight: Cell::new(0),
+      handler_errors: Cell::new(0),
     }
   }
 
@@ -151,6 +155,7 @@ impl ServerState {
       rejected_expired: self.rejected_expired.get(),
       rejected_overloaded: self.rejected_overloaded.get(),
       canceled_mid_flight: self.canceled_mid_flight.get(),
+      handler_errors: self.handler_errors.get(),
     }
   }
 }
@@ -624,14 +629,22 @@ async fn dispatch_stream<D: UdpDriver + 'static, H: RpcHandler<D> + 'static>(
       } else {
         Duration::ZERO
       };
-      if let Either::Right(()) = select(handler.handle(ctx, first, stream), sleep(dur)).await
-        && let Some(source) = cancels.borrow().get(&stream_id)
-      {
-        source.abort();
+      match select(handler.handle(ctx, first, stream), sleep(dur)).await {
+        Either::Left(Ok(())) => {}
+        Either::Left(Err(_)) => {
+          state.handler_errors.set(state.handler_errors.get() + 1);
+        }
+        Either::Right(()) => {
+          if let Some(source) = cancels.borrow().get(&stream_id) {
+            source.abort();
+          }
+        }
       }
     }
     None => {
-      let _ = handler.handle(ctx, first, stream).await;
+      if handler.handle(ctx, first, stream).await.is_err() {
+        state.handler_errors.set(state.handler_errors.get() + 1);
+      }
     }
   }
   drop(permit);

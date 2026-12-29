@@ -161,6 +161,16 @@ fn ar112_03_draining_stream_burst_bounds_ctrl_queue_and_rejects_limit() {
         "still-alive emitted",
       )
       .await;
+    wait_until(
+      || {
+        !p.proxy.stop_ids(8).is_empty()
+          && p
+            .proxy
+            .has_srv(|f| matches!(f, Frame::StopSending { id: 4, .. }))
+      },
+      "StopSending id=4 and distinct >= 8",
+    )
+    .await;
     let dup_stop = p
       .proxy
       .cnt_srv(|f| matches!(f, Frame::StopSending { id: 4, .. }));

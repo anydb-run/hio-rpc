@@ -8,7 +8,7 @@ use std::{
   time::Duration,
 };
 
-use hio_exec::{Executor, select, sleep, spawn_local, timeout, yield_now};
+use hio_exec::{Either, Executor, select, sleep, spawn_local, timeout, yield_now};
 #[cfg(target_os = "linux")]
 use hio_linux::LinuxDriver as PlatDriver;
 #[cfg(target_os = "macos")]
@@ -435,8 +435,8 @@ fn plain_endpoint_set_surfaces_fatal_error_while_sibling_endpoint_is_alive() {
     wake.send_to(b"wake", addrs[0]).expect("wake send");
 
     let res = match select(set.accept(), sleep(Duration::from_secs(3))).await {
-      hio_exec::Either::Left(res) => res,
-      hio_exec::Either::Right(()) => panic!("set.accept hung when endpoint 0 failed fatally"),
+      Either::Left(res) => res,
+      Either::Right(()) => panic!("set.accept hung when endpoint 0 failed fatally"),
     };
     assert!(matches!(res, Err(Error::Closed)));
   });

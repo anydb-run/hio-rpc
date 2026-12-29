@@ -325,6 +325,17 @@ impl<C: RpcConn, S: PathSelector> MultiPathRpcClient<C, S> {
     self.inner.borrow().slots.len()
   }
 
+  /// Returns `true` if at least one open path slot serves `plane`.
+  #[must_use]
+  pub fn has_open_path(&self, plane: Plane) -> bool {
+    self
+      .inner
+      .borrow()
+      .slots
+      .iter()
+      .any(|s| s.meta.planes.contains(plane) && !s.conn.is_closed() && !s.conn.is_peer_draining())
+  }
+
   /// Returns live read-only views of candidate slots matching `plane` at the current time.
   #[must_use]
   pub fn slot_views(&self, plane: Plane) -> Vec<PathSlotView> {
@@ -381,9 +392,10 @@ impl<C: RpcConn, S: PathSelector> MultiPathRpcClient<C, S> {
     let mut inner = self.inner.borrow_mut();
     let max_ms = (inner.cfg.circuit_max_backoff.as_millis() as u64).max(1);
     let thresh = inner.cfg.fail_threshold.max(1);
+    let multi_path = inner.slots.len() > 1;
     if let Some(s) = inner.slots.get_mut(slot) {
       s.consec_fail = s.consec_fail.saturating_add(1);
-      if fatal || s.consec_fail >= thresh {
+      if fatal || (multi_path && s.consec_fail >= thresh) {
         let wait = s.backoff_ms.min(max_ms);
         s.state = PathState::CircuitOpen;
         s.open_until = Some(now + Duration::from_millis(wait));
